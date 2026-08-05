@@ -36,6 +36,7 @@ function roleRevealSnapshot(revision: number): RoomSnapshot {
     ],
     settings: {
       mode: 'standard',
+      shadowMerlinEnabled: false,
       ladyEnabled: true,
       ladyRecommended: false,
       listed: true,
@@ -88,6 +89,26 @@ function roleRevealSnapshot(revision: number): RoomSnapshot {
       eligibleTargetIds: [],
       assassinationTargetId: null,
     },
+    shadowMerlin: {
+      enabled: false,
+      transformed: false,
+      councilTriggered: false,
+      councilOpened: null,
+      ballotsSubmitted: 0,
+      myBallotSubmitted: false,
+      eligibleExileTargetIds: [],
+      assassinationDecisionsSubmitted: 0,
+      myAssassinationDecisionSubmitted: false,
+      assassinationChosen: null,
+      assassinationTargetsSubmitted: 0,
+      myAssassinationTargetSubmitted: false,
+      eligibleAssassinationTargetIds: [],
+      assassinationTargetId: null,
+      exileTargetId: null,
+      exileSuccess: null,
+      openVotes: [],
+      targetVotes: [],
+    },
     chat: {
       maxLength: 300,
       messages: [],
@@ -103,6 +124,9 @@ function roleRevealSnapshot(revision: number): RoomSnapshot {
       canVoteMission: false,
       canMissionFail: false,
       canContinueRound: false,
+      canSubmitExileCouncilBallot: false,
+      canSubmitExileCouncilAssassinationDecision: false,
+      canSubmitExileCouncilAssassinationTarget: false,
       canUseLady: false,
       canAcknowledgeLady: false,
       canAssassinate: false,
@@ -619,6 +643,142 @@ describe('AvalonTable role reveal', () => {
     expect(action).toHaveBeenCalledWith('dissenting_assassinate', {
       target_id: 'p3',
     })
+  })
+
+  it('submits the two anonymous shadow-council choices together', async () => {
+    const snapshot = roleRevealSnapshot(1)
+    snapshot.phase = 'exile_council_ballot'
+    snapshot.settings.mode = 'court_undercurrent'
+    snapshot.settings.shadowMerlinEnabled = true
+    snapshot.shadowMerlin.enabled = true
+    snapshot.shadowMerlin.councilTriggered = true
+    snapshot.shadowMerlin.eligibleExileTargetIds = ['p1']
+    snapshot.actions.canConfirmRole = false
+    snapshot.actions.canSubmitExileCouncilBallot = true
+    const pinia = createPinia()
+    const room = useArcadeStore(pinia)
+    const action = vi.spyOn(room, 'action').mockResolvedValue()
+    const wrapper = mount(AvalonTable, {
+      props: { snapshot },
+      global: { plugins: [pinia] },
+    })
+
+    expect(wrapper.text()).toContain('祓影议庭提案')
+    expect(wrapper.text()).toContain('预先锁定祓影目标')
+    expect(wrapper.text()).toContain('启庭表决')
+    expect(wrapper.text()).toContain('提交祓影票')
+    expect(wrapper.text()).not.toContain('裁影')
+    expect(wrapper.text()).toContain('系统不会提示你的票是否有效')
+    await wrapper.get('.decision-button.approve').trigger('click')
+    await wrapper.get('.player-grid .player-tile').trigger('click')
+    await wrapper.get('.primary-button').trigger('click')
+
+    expect(action).toHaveBeenCalledWith('exile_council_ballot', {
+      open_council: true,
+      target_id: 'p1',
+    })
+  })
+
+  it('only lets a non-assassin abandon the council assassination', async () => {
+    const snapshot = roleRevealSnapshot(1)
+    snapshot.phase = 'exile_council_assassination_decision'
+    snapshot.settings.mode = 'court_undercurrent'
+    snapshot.settings.shadowMerlinEnabled = true
+    snapshot.shadowMerlin.enabled = true
+    snapshot.shadowMerlin.councilTriggered = true
+    snapshot.shadowMerlin.councilOpened = true
+    snapshot.actions.canConfirmRole = false
+    snapshot.actions.canSubmitExileCouncilAssassinationDecision = true
+    snapshot.self.role = {
+      code: 'loyal_servant',
+      label: '亚瑟的忠臣',
+      alignment: 'good',
+      description: '没有额外信息。',
+      knowledge: [],
+    }
+    const pinia = createPinia()
+    const room = useArcadeStore(pinia)
+    const action = vi.spyOn(room, 'action').mockResolvedValue()
+    const wrapper = mount(AvalonTable, {
+      props: { snapshot },
+      global: { plugins: [pinia] },
+    })
+
+    expect(wrapper.text()).toContain('你并非刺客，只需确认放弃刺杀')
+    expect(wrapper.find('.decision-button.approve').exists()).toBe(false)
+    await wrapper.get('.decision-button.reject').trigger('click')
+    await wrapper.get('.danger-button').trigger('click')
+
+    expect(action).toHaveBeenCalledWith(
+      'council_assassination_decision',
+      { assassinate: false },
+    )
+  })
+
+  it('lets the assassin choose whether to launch the council assassination', () => {
+    const snapshot = roleRevealSnapshot(1)
+    snapshot.phase = 'exile_council_assassination_decision'
+    snapshot.actions.canConfirmRole = false
+    snapshot.actions.canSubmitExileCouncilAssassinationDecision = true
+    snapshot.self.role = {
+      code: 'assassin',
+      label: '刺客',
+      alignment: 'evil',
+      description: '刺杀梅林。',
+      knowledge: [],
+    }
+    const wrapper = mount(AvalonTable, {
+      props: { snapshot },
+      global: { plugins: [createPinia()] },
+    })
+
+    expect(wrapper.text()).toContain('你是刺客，请决定是否发动刺杀')
+    expect(wrapper.text()).toContain('放弃刺杀')
+    expect(wrapper.text()).toContain('发动刺杀')
+  })
+
+  it('does not ask shadow Merlin to choose the assassination target', () => {
+    const snapshot = roleRevealSnapshot(1)
+    snapshot.phase = 'exile_council_assassination_target'
+    snapshot.actions.canConfirmRole = false
+    snapshot.actions.canSubmitExileCouncilAssassinationTarget = false
+    snapshot.self.role = {
+      code: 'shadow_merlin',
+      label: '暗影梅林',
+      alignment: 'good',
+      description: '保护梅林。',
+      knowledge: [],
+    }
+    const wrapper = mount(AvalonTable, {
+      props: { snapshot },
+      global: { plugins: [createPinia()] },
+    })
+
+    expect(wrapper.text()).toContain('刺客正在选择目标')
+    expect(wrapper.text()).toContain('你不需要进行任何操作')
+    expect(wrapper.find('.player-grid').exists()).toBe(false)
+  })
+
+  it('only shows the council target picker to the assassin', () => {
+    const snapshot = roleRevealSnapshot(1)
+    snapshot.phase = 'exile_council_assassination_target'
+    snapshot.actions.canConfirmRole = false
+    snapshot.actions.canSubmitExileCouncilAssassinationTarget = true
+    snapshot.shadowMerlin.eligibleAssassinationTargetIds = ['p2']
+    snapshot.self.role = {
+      code: 'assassin',
+      label: '刺客',
+      alignment: 'evil',
+      description: '刺杀梅林。',
+      knowledge: [],
+    }
+    const wrapper = mount(AvalonTable, {
+      props: { snapshot },
+      global: { plugins: [createPinia()] },
+    })
+
+    expect(wrapper.text()).toContain('你是刺客，请选择刺杀目标')
+    expect(wrapper.find('.player-grid').exists()).toBe(true)
   })
 
   it('renders the early assassination target in the final record', () => {

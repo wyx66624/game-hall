@@ -146,6 +146,7 @@ describe('ArcadeHome', () => {
 
     expect(createRoom).toHaveBeenCalledWith('avalon', {
       mode: 'court_undercurrent',
+      shadowMerlinEnabled: false,
       ladyEnabled: false,
       listed: true,
       allowGuests: true,
@@ -189,6 +190,42 @@ describe('ArcadeHome', () => {
     expect(wrapper.text()).toContain('把整座圆盘移到最右侧')
     expect(wrapper.find('[data-testid="solo-challenge-icon"] svg').exists()).toBe(true)
     expect(wrapper.find('.solo-game-mark').exists()).toBe(false)
+  })
+
+  it('automatically creates and starts a single-player plugin room', async () => {
+    const pinia = createPinia()
+    const arcade = useArcadeStore(pinia)
+    const createRoom = vi.spyOn(arcade, 'createRoom').mockResolvedValue(true)
+    const startGame = vi.spyOn(arcade, 'startGame').mockResolvedValue()
+    const wrapper = mount(ArcadeHome, {
+      props: {
+        game: {
+          key: 'plugin-number-vault',
+          name: '数字密匣',
+          players: '1 人',
+          description: '六次机会破解秘密数字',
+        },
+        account: {
+          id: 'account-1',
+          username: 'tester',
+          playerName: '测试玩家',
+          nextRenameAt: null,
+          createdAt: '2026-08-01T00:00:00Z',
+        },
+      },
+      global: { plugins: [pinia] },
+    })
+
+    expect(wrapper.find('.multiplayer-match-launcher').exists()).toBe(false)
+    expect(wrapper.text()).toContain('自动创建单人房间')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(createRoom).toHaveBeenCalledWith(
+      'plugin-number-vault',
+      expect.objectContaining({ listed: false, allowGuests: true }),
+    )
+    expect(startGame).toHaveBeenCalledOnce()
   })
 
   it('starts an expert Minesweeper challenge with classic rules', async () => {

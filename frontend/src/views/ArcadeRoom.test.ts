@@ -121,6 +121,7 @@ function avalonSnapshot(
     ],
     settings: {
       mode: 'standard',
+      shadowMerlinEnabled: false,
       ladyEnabled: true,
       ladyRecommended: false,
       listed: true,
@@ -173,6 +174,26 @@ function avalonSnapshot(
       eligibleTargetIds: [],
       assassinationTargetId: null,
     },
+    shadowMerlin: {
+      enabled: false,
+      transformed: false,
+      councilTriggered: false,
+      councilOpened: null,
+      ballotsSubmitted: 0,
+      myBallotSubmitted: false,
+      eligibleExileTargetIds: [],
+      assassinationDecisionsSubmitted: 0,
+      myAssassinationDecisionSubmitted: false,
+      assassinationChosen: null,
+      assassinationTargetsSubmitted: 0,
+      myAssassinationTargetSubmitted: false,
+      eligibleAssassinationTargetIds: [],
+      assassinationTargetId: null,
+      exileTargetId: null,
+      exileSuccess: null,
+      openVotes: [],
+      targetVotes: [],
+    },
     chat: { maxLength: 300, messages: [] },
     actions: {
       canStart: false,
@@ -185,6 +206,9 @@ function avalonSnapshot(
       canVoteMission: false,
       canMissionFail: false,
       canContinueRound: false,
+      canSubmitExileCouncilBallot: false,
+      canSubmitExileCouncilAssassinationDecision: false,
+      canSubmitExileCouncilAssassinationTarget: false,
       canUseLady: false,
       canAcknowledgeLady: false,
       canAssassinate: false,
@@ -198,6 +222,7 @@ function avalonSnapshot(
   outer.gameName = '阿瓦隆'
   outer.options = {
     mode: inner.settings.mode,
+    shadowMerlinEnabled: false,
     ladyEnabled: true,
     listed: true,
     earlyAssassinationEnabled: false,
@@ -275,6 +300,32 @@ describe('ArcadeRoom', () => {
     expect(wrapper.get('.arcade-game-stage').element.lastElementChild?.classList).toContain(
       'match-request-panel',
     )
+  })
+
+  it('uses the shared solo room shell for a one-player plugin', () => {
+    const room = snapshot('plugin-number-vault')
+    room.gameName = '数字密匣'
+    room.requiredPlayers = 1
+    room.phase = 'playing'
+    room.actions.canAct = true
+    room.game = {
+      minimum: 1,
+      maximum: 20,
+      maxAttempts: 6,
+      remainingAttempts: 6,
+      guesses: [],
+      hint: 'ready',
+      answer: null,
+      won: false,
+    }
+    const wrapper = shallowMount(ArcadeRoom, {
+      props: { snapshot: room },
+      global: { plugins: [createPinia()] },
+    })
+
+    expect(wrapper.getComponent(RoomPageHeader).props('title')).toBe('数字密匣')
+    expect(wrapper.find('.arcade-player-strip').exists()).toBe(false)
+    expect(wrapper.findComponent({ name: 'ArcadeChatPanel' }).exists()).toBe(false)
   })
 
   it('runs the Avalon lobby inside the same shared room shell', async () => {

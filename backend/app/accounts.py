@@ -559,6 +559,7 @@ class AccountStore:
         self,
         *,
         game_key: str,
+        game_name: str | None = None,
         match_id: str,
         room_code: str,
         winner: str,
@@ -569,11 +570,39 @@ class AccountStore:
         players: list[dict[str, Any]],
         ranked: bool = True,
     ) -> bool:
-        if game_key not in GAME_NAMES or not players:
+        if (
+            not players
+            or len(game_key) > 32
+            or (
+                game_key not in GAME_NAMES
+                and not game_key.startswith("plugin-")
+            )
+        ):
             return False
         self.initialize()
         try:
             with self.engine.begin() as connection:
+                stored_game_name = game_name or GAME_NAMES.get(
+                    game_key, game_key
+                )
+                existing_game = connection.execute(
+                    select(games.c.name).where(games.c.key == game_key)
+                ).scalar_one_or_none()
+                if existing_game is None:
+                    connection.execute(
+                        insert(games).values(
+                            key=game_key,
+                            name=stored_game_name,
+                            enabled=True,
+                            created_at=self._now(),
+                        )
+                    )
+                elif existing_game != stored_game_name:
+                    connection.execute(
+                        update(games)
+                        .where(games.c.key == game_key)
+                        .values(name=stored_game_name, enabled=True)
+                    )
                 existing = connection.execute(
                     select(matches.c.id).where(matches.c.id == match_id)
                 ).scalar_one_or_none()
@@ -1017,11 +1046,12 @@ class AccountStore:
         wins = {role: 0 for role in AVALON_ROLE_SKIN_ROLES}
         for row in rows:
             role = str(row["role"])
-            role_family = (
-                "loyal_servant"
-                if role == "dissenting_courtier"
-                else role
-            )
+            if role == "dissenting_courtier":
+                role_family = "loyal_servant"
+            elif role == "shadow_merlin":
+                role_family = "merlin"
+            else:
+                role_family = role
             if role_family in wins:
                 wins[role_family] += int(row["wins"])
 
@@ -1189,6 +1219,7 @@ class AccountStore:
     def _match_details(room: Room) -> dict:
         return {
             "mode": room.settings.mode.value,
+            "shadowMerlinEnabled": room.settings.shadow_merlin_enabled,
             "players": [
                 {
                     "id": player.id,
@@ -1201,6 +1232,10 @@ class AccountStore:
                     "finalAlignment": player.alignment.value,
                     "transformed": (
                         player.id == room.transformed_player_id
+                    ),
+                    "shadowMerlinTransformed": (
+                        player.role == Role.SHADOW_MERLIN
+                        and room.shadow_merlin_transformed
                     ),
                 }
                 for player in room.players
@@ -1263,6 +1298,28 @@ class AccountStore:
                 "assassinationTargetId": (
                     room.dissenting_assassination_target_id
                 ),
+            },
+            "shadowMerlin": {
+                "enabled": room.settings.shadow_merlin_enabled,
+                "transformed": room.shadow_merlin_transformed,
+                "councilTriggered": room.exile_council_triggered,
+                "councilOpened": room.exile_council_opened,
+                "openVotes": dict(room.exile_council_open_votes),
+                "targetVotes": dict(room.exile_council_target_votes),
+                "assassinationDecisions": dict(
+                    room.exile_council_assassination_decisions
+                ),
+                "assassinationChosen": (
+                    room.exile_council_assassination_chosen
+                ),
+                "assassinationTargets": dict(
+                    room.exile_council_assassination_targets
+                ),
+                "assassinationTargetId": (
+                    room.exile_council_assassination_target_id
+                ),
+                "exileTargetId": room.exile_council_exile_target_id,
+                "exileSuccess": room.exile_council_exile_success,
             },
             "endingRoute": room.ending_route,
         }

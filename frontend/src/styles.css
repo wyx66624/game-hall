@@ -2071,6 +2071,10 @@ button:disabled {
   gap: 12px;
 }
 
+.vote-actions.single-action {
+  grid-template-columns: 1fr;
+}
+
 .decision-button,
 .mission-card {
   display: grid;
@@ -2108,6 +2112,12 @@ button:disabled {
   border-color: rgba(225, 114, 114, 0.3);
   color: #f2b0b0;
   background: linear-gradient(145deg, rgba(122, 43, 49, 0.5), rgba(36, 32, 34, 0.75));
+}
+
+.decision-button.selected {
+  border-color: var(--gold);
+  box-shadow: 0 0 0 2px rgba(207, 169, 91, 0.22);
+  transform: translateY(-1px);
 }
 
 .private-warning {

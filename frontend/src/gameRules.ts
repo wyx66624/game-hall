@@ -1,4 +1,9 @@
 import type { ArcadeGameKey } from './types/arcade'
+import {
+  thirdPartyGameDefaultOptions,
+  thirdPartyGameDefinition,
+  thirdPartyGameRuleLabels,
+} from './thirdPartyGameRegistry'
 
 const NEGOTIATION_GAMES = new Set<ArcadeGameKey>([
   'gomoku',
@@ -9,9 +14,17 @@ const NEGOTIATION_GAMES = new Set<ArcadeGameKey>([
 export function defaultGameRules(
   gameKey: ArcadeGameKey,
 ): Record<string, unknown> {
+  if (thirdPartyGameDefinition(gameKey)) {
+    return {
+      firstPlayer: 'random',
+      allowGuests: true,
+      ...thirdPartyGameDefaultOptions(gameKey),
+    }
+  }
   if (gameKey === 'avalon') {
     return {
       mode: 'standard',
+      shadowMerlinEnabled: false,
       ladyEnabled: true,
       listed: true,
       allowGuests: true,
@@ -58,6 +71,11 @@ export function gameRuleLabels(
   rawOptions: Record<string, unknown>,
 ): string[] {
   const options = withDefaultGameRules(gameKey, rawOptions)
+  if (thirdPartyGameDefinition(gameKey)) {
+    const labels = thirdPartyGameRuleLabels(gameKey)
+    labels.push(options.allowGuests ? '允许游客' : '仅登录玩家')
+    return labels
+  }
   if (gameKey === 'avalon') {
     const labels = [
       options.mode === 'court_undercurrent' ? '王庭暗流' : '标准阿瓦隆',
@@ -68,6 +86,10 @@ export function gameRuleLabels(
       labels.push(options.ladyEnabled ? '启用湖中仙女' : '不启用湖中仙女')
       if (options.earlyAssassinationEnabled) labels.push('允许提前刺杀')
     }
+    if (
+      options.mode === 'court_undercurrent' &&
+      options.shadowMerlinEnabled
+    ) labels.push('暗影梅林扩展')
     return labels
   }
   if (gameKey === 'reaction') return ['三轮测试']

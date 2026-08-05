@@ -34,6 +34,7 @@ import {
 } from '../types/arcade'
 import type { RoleSkinLoadoutRoleOption } from '../components/uiTypes'
 import { gameRuleLabels, withDefaultGameRules } from '../gameRules'
+import { isSoloGameKey } from '../gameCatalog'
 import { AVALON_COURT_GUIDE } from '../gameModeGuides'
 import {
   ROLE_SKINS,
@@ -74,10 +75,12 @@ import MinesweeperBoard from '../games/minesweeper/MinesweeperBoard.vue'
 import HanoiGame from '../games/hanoi/HanoiGame.vue'
 import PokerTable from '../games/poker/PokerTable.vue'
 import AvalonTable from '../games/avalon/AvalonTable.vue'
+import { thirdPartyGameComponent } from '../thirdPartyGameRegistry'
 
 const props = defineProps<{ snapshot: ArcadeSnapshot }>()
 const emit = defineEmits<{ settings: [] }>()
 const arcade = useArcadeStore()
+const pluginGameComponent = computed(() => thirdPartyGameComponent(props.snapshot.gameKey))
 const avalonSnapshot = computed(
   () => isAvalonArcadeSnapshot(props.snapshot) ? props.snapshot.game : null,
 )
@@ -131,7 +134,7 @@ const inviteUrl = computed(() => {
 const selfRematchReady = computed(() =>
   props.snapshot.rematchReadyPlayerIds.includes(props.snapshot.self.id),
 )
-const isSolo = computed(() => ['reaction', 'schulte', 'minesweeper', 'hanoi'].includes(props.snapshot.gameKey))
+const isSolo = computed(() => isSoloGameKey(props.snapshot.gameKey))
 const activeGameSkinKind = computed(() => gameSkinKind(props.snapshot.gameKey))
 const activeGameSkinStyle = computed(() => (
   activeGameSkinKind.value ? gameSkinCssVariables(activeGameSkin.value) : undefined
@@ -201,6 +204,9 @@ const avalonPhaseLabel = computed(() => {
     assassination: '最后刺杀',
     dagger_grant: '黑誓授刃',
     final_council: '最后议事',
+    exile_council_ballot: '祓影议庭提案',
+    exile_council_assassination_decision: '祓影议庭',
+    exile_council_assassination_target: '暗刃刺杀',
     game_over: '本局终章',
   }[phase]
 })
@@ -217,7 +223,9 @@ const roomHeaderEyebrow = computed(() => {
           ? ` · ${props.snapshot.game.difficultyLabel}`
           : props.snapshot.gameKey === 'hanoi'
             ? ' · 单人益智'
-            : ''
+            : isSolo.value
+              ? ' · 单人挑战'
+              : ''
   return `${props.snapshot.gameName}${suffix}`
 })
 const roomHeaderTitle = computed(() => {
@@ -227,7 +235,8 @@ const roomHeaderTitle = computed(() => {
     minesweeper: '扫雷挑战',
     hanoi: '汉诺塔挑战',
   }
-  return soloTitles[props.snapshot.gameKey] ?? `房间 ${props.snapshot.roomCode}`
+  if (isSolo.value) return soloTitles[props.snapshot.gameKey] ?? props.snapshot.gameName
+  return `房间 ${props.snapshot.roomCode}`
 })
 const roomStatsMode = computed(() => (
   props.snapshot.gameKey === 'minesweeper'
@@ -594,7 +603,13 @@ function openSharedChat() {
     <section v-if="snapshot.phase === 'lobby'" class="surface arcade-waiting">
       <UsersRound :size="48" />
       <h2>等待玩家到齐</h2>
-      <p v-if="missingPlayers > 0">还需要 {{ missingPlayers }} 名玩家</p>
+      <p
+        v-if="avalonSnapshot?.settings.shadowMerlinEnabled && snapshot.players.length < 6"
+      >
+        暗影梅林扩展至少需要 6 名玩家，还需
+        {{ 6 - snapshot.players.length }} 名
+      </p>
+      <p v-else-if="missingPlayers > 0">还需要 {{ missingPlayers }} 名玩家</p>
       <p v-else-if="availableSeats > 0">已可开始，还可加入 {{ availableSeats }} 名玩家</p>
       <p v-else>人员已到齐，房主可以开始</p>
       <button v-if="!isSolo" type="button" class="room-code-share" aria-label="显示加入二维码" @click="showQr = true">
@@ -649,6 +664,7 @@ function openSharedChat() {
       <SchulteGrid v-else-if="snapshot.gameKey === 'schulte'" :snapshot="snapshot" />
       <MinesweeperBoard v-else-if="snapshot.gameKey === 'minesweeper'" :snapshot="snapshot" />
       <HanoiGame v-else-if="snapshot.gameKey === 'hanoi'" :snapshot="snapshot" />
+      <component v-else-if="pluginGameComponent" :is="pluginGameComponent" :snapshot="snapshot" />
       <AvalonTable
         v-else-if="avalonSnapshot"
         :snapshot="avalonSnapshot"
