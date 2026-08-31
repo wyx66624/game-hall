@@ -5,12 +5,16 @@ import random
 from dataclasses import dataclass, field
 from typing import Any
 
+from backend.app.arcade.bots import BotAvailability
 from backend.app.arcade.models import ArcadePlayer, ArcadeRoom
 from backend.app.games.base import GameRuleError
 
 
 SUITS = ("spade", "heart", "club", "diamond")
 VARIANTS = {"classic", "laizi", "no_shuffle"}
+PLAYER_COUNT = 3
+OPENING_HAND_SIZE = 17
+OPENING_DEAL_CARD_COUNT = PLAYER_COUNT * OPENING_HAND_SIZE
 RANK_LABELS = {
     **{rank: str(rank) for rank in range(3, 11)},
     11: "J",
@@ -79,7 +83,6 @@ class DoudizhuState:
     bottom_cards: list[Card] = field(default_factory=list)
     bids: list[dict[str, Any]] = field(default_factory=list)
     current_bidder: int = 0
-    bidding_turns: int = 0
     landlord_candidate_seat: int | None = None
     landlord_seat: int | None = None
     current_seat: int | None = None
@@ -98,6 +101,12 @@ class DoudizhuState:
     settlement: dict[str, Any] | None = None
     next_deck: list[Card] | None = field(default=None, repr=False)
     variant: str = "classic"
+    deal_number: int = 0
+    revealed_seats: list[int] = field(default_factory=list)
+    opening_deal_card_ids: dict[int, list[str]] = field(
+        default_factory=dict,
+        repr=False,
+    )
 
 
 def create_deck() -> list[Card]:
@@ -206,18 +215,17 @@ def _classify_ranks(ranks_input: list[int]) -> PlayPattern:
 
     if size % 3 == 0:
         sequence_length = size // 3
-        sequence = _find_triple_sequence(counts, sequence_length)
-        if sequence is not None and all(counts[rank] == 3 for rank in sequence):
-            if len(counts) == sequence_length:
+        for sequence in reversed(_triple_sequences(counts, sequence_length)):
+            if len(counts) == sequence_length and all(
+                counts[rank] == 3 for rank in sequence
+            ):
                 return PlayPattern("airplane", sequence[-1], size, sequence_length)
     if size % 4 == 0:
         sequence_length = size // 4
-        sequence = _find_triple_sequence(counts, sequence_length)
-        if sequence is not None:
+        for sequence in reversed(_triple_sequences(counts, sequence_length)):
             remaining = _remaining_counts(counts, sequence)
             if (
-                len(remaining) == sequence_length
-                and all(count == 1 for count in remaining.values())
+                sum(remaining.values()) == sequence_length
                 and all(rank not in sequence for rank in remaining)
             ):
                 return PlayPattern(
@@ -225,8 +233,7 @@ def _classify_ranks(ranks_input: list[int]) -> PlayPattern:
                 )
     if size % 5 == 0:
         sequence_length = size // 5
-        sequence = _find_triple_sequence(counts, sequence_length)
-        if sequence is not None:
+        for sequence in reversed(_triple_sequences(counts, sequence_length)):
             remaining = _remaining_counts(counts, sequence)
             if len(remaining) == sequence_length and all(
                 count == 2 for count in remaining.values()
@@ -235,9 +242,7 @@ def _classify_ranks(ranks_input: list[int]) -> PlayPattern:
     if size == 6 and 4 in counts.values():
         main = next(rank for rank, count in counts.items() if count == 4)
         remaining = {rank: count for rank, count in counts.items() if rank != main}
-        if len(remaining) == 2 and all(
-            count == 1 for count in remaining.values()
-        ):
+        if sum(remaining.values()) == 2:
             return PlayPattern("four_two_single", main, 6)
     if size == 8 and 4 in counts.values():
         main = next(rank for rank, count in counts.items() if count == 4)
@@ -298,17 +303,18 @@ def _is_sequence(ranks: list[int]) -> bool:
     )
 
 
-def _find_triple_sequence(counts: dict[int, int], length: int) -> list[int] | None:
+def _triple_sequences(counts: dict[int, int], length: int) -> list[list[int]]:
     if length < 2:
-        return None
+        return []
     triple_ranks = sorted(
         rank for rank, count in counts.items() if count >= 3 and rank <= 14
     )
+    sequences: list[list[int]] = []
     for start in range(len(triple_ranks) - length + 1):
         sequence = triple_ranks[start : start + length]
         if _is_sequence(sequence):
-            return sequence
-    return None
+            sequences.append(sequence)
+    return sequences
 
 
 def _remaining_counts(
@@ -325,9 +331,42 @@ class DoudizhuEngine:
     name = "斗地主"
     min_players = 3
     max_players = 3
+    bot_difficulties = ("douzero",)
+    default_bot_difficulty = "douzero"
+    bot_timeout_seconds = 8.0
+    bot_action_interval_seconds = 1.0
 
     def __init__(self, rng: random.Random | random.SystemRandom | None = None) -> None:
         self.rng = rng or random.SystemRandom()
+        from .bots import DoudizhuBotStrategy
+
+        self.bot_strategy = DoudizhuBotStrategy(self, rng=self.rng)
+
+    async def choose_bot_action_async(self, room: ArcadeRoom):
+        return await self.bot_strategy.choose_action(room)
+
+    def fallback_bot_action(self, room: ArcadeRoom):
+        return self.bot_strategy.fallback_action(room)
+
+    async def close(self) -> None:
+        await self.bot_strategy.close()
+
+    async def warm_up(self) -> None:
+        await self.bot_strategy.warm_up()
+
+    def bot_availability(self, room: ArcadeRoom) -> BotAvailability:
+        if room.options.get("variant", "classic") == "laizi":
+            return BotAvailability(False, "癞子玩法暂不支持 DouZero AI 玩家")
+        if not getattr(
+            self.bot_strategy.client,
+            "available",
+            self.bot_strategy.client.configured,
+        ):
+            return BotAvailability(
+                False,
+                "请先启用并正确配置 DouZero AI 引擎",
+            )
+        return BotAvailability(True)
 
     def room_options(self, options: dict[str, Any]) -> dict[str, Any]:
         variant = options.get("variant", "classic")
@@ -337,6 +376,19 @@ class DoudizhuEngine:
 
     def initial_state(self) -> DoudizhuState:
         return DoudizhuState()
+
+    def repair_restored_room(self, room: ArcadeRoom) -> None:
+        state = room.state
+        if not isinstance(state, DoudizhuState):
+            return
+        state.deal_number = max(1, int(getattr(state, "deal_number", 1)))
+        state.revealed_seats = list(getattr(state, "revealed_seats", []))
+        state.opening_deal_card_ids = {
+            seat: self._opening_deal_order(state, seat)
+            for seat in range(PLAYER_COUNT)
+        }
+        if room.phase == "bidding" and state.landlord_candidate_seat is not None:
+            self._advance_rob_phase(room)
 
     def start(self, room: ArcadeRoom) -> None:
         previous = room.state if isinstance(room.state, DoudizhuState) else None
@@ -353,13 +405,26 @@ class DoudizhuEngine:
         else:
             deck = create_deck()
             self.rng.shuffle(deck)
+        opening_hands = {
+            seat: list(
+                deck[
+                    seat * OPENING_HAND_SIZE : (seat + 1) * OPENING_HAND_SIZE
+                ]
+            )
+            for seat in range(PLAYER_COUNT)
+        }
         state = DoudizhuState(
             hands={
-                seat: self._sort_hand(deck[seat * 17 : (seat + 1) * 17])
-                for seat in range(3)
+                seat: self._sort_hand(cards)
+                for seat, cards in opening_hands.items()
             },
-            bottom_cards=self._sort_hand(deck[51:]),
+            bottom_cards=self._sort_hand(deck[OPENING_DEAL_CARD_COUNT:]),
             variant=variant,
+            deal_number=getattr(previous, "deal_number", 0) + 1,
+            opening_deal_card_ids={
+                seat: [card.id for card in cards]
+                for seat, cards in opening_hands.items()
+            },
         )
         room.state = state
         room.phase = "bidding"
@@ -370,10 +435,14 @@ class DoudizhuEngine:
         self.rng.shuffle(deck)
         gathered = [
             card
-            for seat in range(3)
-            for card in self._sort_hand(deck[seat * 17 : (seat + 1) * 17])
+            for seat in range(PLAYER_COUNT)
+            for card in self._sort_hand(
+                deck[
+                    seat * OPENING_HAND_SIZE : (seat + 1) * OPENING_HAND_SIZE
+                ]
+            )
         ]
-        gathered.extend(self._sort_hand(deck[51:]))
+        gathered.extend(self._sort_hand(deck[OPENING_DEAL_CARD_COUNT:]))
         return gathered
 
     def act(
@@ -385,6 +454,9 @@ class DoudizhuEngine:
     ) -> None:
         if action == "resign":
             self._resign(room, player)
+            return
+        if action == "reveal_hand":
+            self._reveal_hand(room, player)
             return
         if room.phase == "bidding":
             if action != "bid":
@@ -405,6 +477,7 @@ class DoudizhuEngine:
         return {
             "phase": room.phase,
             "variant": state.variant,
+            "dealNumber": getattr(state, "deal_number", 1),
             "currentPlayerId": (
                 room.players[
                     state.current_bidder
@@ -439,9 +512,22 @@ class DoudizhuEngine:
             if state.landlord_seat is not None
             else [],
             "hand": [card.as_dict() for card in state.hands.get(viewer.seat, [])],
+            "dealOrder": self._opening_deal_order(state, viewer.seat),
             "cardCounts": {
                 room.players[seat].id: len(state.hands.get(seat, []))
                 for seat in range(len(room.players))
+            },
+            "revealedHands": {
+                room.players[seat].id: [
+                    card.as_dict() for card in state.hands.get(seat, [])
+                ]
+                for seat in getattr(state, "revealed_seats", [])
+                if 0 <= seat < len(room.players)
+            },
+            "revealedDealOrders": {
+                room.players[seat].id: self._opening_deal_order(state, seat)
+                for seat in getattr(state, "revealed_seats", [])
+                if 0 <= seat < len(room.players)
             },
             "teams": {
                 room.players[seat].id: (
@@ -462,12 +548,23 @@ class DoudizhuEngine:
             "wildRank": state.wild_rank,
             "wildLabel": RANK_LABELS.get(state.wild_rank) if state.wild_rank else None,
             "history": [self._history_view(room, entry) for entry in state.history],
-            "remainingRanks": self._remaining_rank_counts(state, viewer.seat),
             "scores": {
                 room.players[seat].id: score for seat, score in state.scores.items()
             },
             "settlement": state.settlement,
         }
+
+    @staticmethod
+    def _reveal_hand(room: ArcadeRoom, player: ArcadePlayer) -> None:
+        if room.phase not in {"bidding", "playing"}:
+            raise GameRuleError("当前不能明牌")
+        state: DoudizhuState = room.state
+        revealed_seats = getattr(state, "revealed_seats", [])
+        if player.seat in revealed_seats:
+            raise GameRuleError("你已经明牌了")
+        revealed_seats.append(player.seat)
+        state.revealed_seats = revealed_seats
+        state.history.append({"type": "reveal", "seat": player.seat})
 
     def player_result(
         self, room: ArcadeRoom, player: ArcadePlayer
@@ -484,7 +581,12 @@ class DoudizhuEngine:
     ) -> None:
         state: DoudizhuState = room.state
         if player.seat != state.current_bidder:
-            raise GameRuleError("还没有轮到你叫地主")
+            action_label = (
+                "叫地主"
+                if state.landlord_candidate_seat is None
+                else "抢地主"
+            )
+            raise GameRuleError(f"还没有轮到你{action_label}")
         expected_positive = (
             "call" if state.landlord_candidate_seat is None else "rob"
         )
@@ -492,17 +594,20 @@ class DoudizhuEngine:
         if decision not in {expected_positive, "pass"}:
             label = "叫地主" if expected_positive == "call" else "抢地主"
             raise GameRuleError(f"请选择{label}或不{label[0]}")
-        state.bids.append({"seat": player.seat, "decision": decision})
-        state.history.append(
-            {"type": "bid", "seat": player.seat, "decision": decision}
-        )
+        bid = {
+            "seat": player.seat,
+            "decision": decision,
+            "mode": expected_positive,
+        }
+        state.bids.append(bid)
+        state.history.append({"type": "bid", **bid})
 
         if state.landlord_candidate_seat is None:
-            state.bidding_turns += 1
             if decision == "call":
                 state.landlord_candidate_seat = player.seat
-                state.bidding_turns = 0
-            elif state.bidding_turns >= 3:
+                self._advance_rob_phase(room)
+                return
+            if len(state.bids) >= 3:
                 if state.variant == "no_shuffle":
                     state.next_deck = self._gather_for_next_deal(state)
                 self.start(room)
@@ -510,14 +615,59 @@ class DoudizhuEngine:
             state.current_bidder = (state.current_bidder + 1) % 3
             return
 
-        state.bidding_turns += 1
         if decision == "rob":
             self._double(state, "抢地主", player.seat)
             state.landlord_candidate_seat = player.seat
-        if state.bidding_turns >= 2:
-            self._assign_landlord(room, state.landlord_candidate_seat)
+        self._advance_rob_phase(room)
+
+    def _advance_rob_phase(self, room: ArcadeRoom) -> None:
+        state: DoudizhuState = room.state
+        pending_robbers = self._pending_robber_seats(state)
+        if pending_robbers:
+            state.current_bidder = pending_robbers[0]
             return
-        state.current_bidder = (state.current_bidder + 1) % 3
+        if state.landlord_candidate_seat is None:
+            raise RuntimeError("抢地主阶段缺少地主候选人")
+        self._assign_landlord(room, state.landlord_candidate_seat)
+
+    @staticmethod
+    def _pending_robber_seats(state: DoudizhuState) -> list[int]:
+        call_index = next(
+            (
+                index
+                for index, bid in enumerate(state.bids)
+                if bid.get("decision") == "call"
+            ),
+            None,
+        )
+        if call_index is None:
+            return []
+
+        caller_seat = state.bids[call_index]["seat"]
+        declined_call_seats = {
+            bid["seat"]
+            for bid in state.bids[:call_index]
+            if bid.get("decision") == "pass"
+        }
+        rob_bids = state.bids[call_index + 1 :]
+        completed_rob_seats = {bid["seat"] for bid in rob_bids}
+        ineligible_seats = declined_call_seats | completed_rob_seats
+        ordered_opponents = (
+            (caller_seat + 1) % 3,
+            (caller_seat + 2) % 3,
+        )
+        pending_opponents = [
+            seat for seat in ordered_opponents if seat not in ineligible_seats
+        ]
+        if pending_opponents:
+            return pending_opponents
+
+        landlord_was_robbed = any(
+            bid.get("decision") == "rob" for bid in rob_bids
+        )
+        if landlord_was_robbed and caller_seat not in completed_rob_seats:
+            return [caller_seat]
+        return []
 
     def _assign_landlord(self, room: ArcadeRoom, seat: int) -> None:
         state: DoudizhuState = room.state
@@ -696,19 +846,6 @@ class DoudizhuEngine:
         )
 
     @staticmethod
-    def _remaining_rank_counts(
-        state: DoudizhuState, viewer_seat: int
-    ) -> dict[str, int]:
-        counts = {rank: (1 if rank >= 16 else 4) for rank in range(3, 18)}
-        known_cards = [
-            *state.played_cards,
-            *state.hands.get(viewer_seat, []),
-        ]
-        for card in known_cards:
-            counts[card.rank] -= 1
-        return {str(rank): count for rank, count in counts.items()}
-
-    @staticmethod
     def _history_view(room: ArcadeRoom, entry: dict[str, Any]) -> dict[str, Any]:
         seat = entry.get("seat")
         if not isinstance(seat, int) or not 0 <= seat < len(room.players):
@@ -742,4 +879,17 @@ class DoudizhuEngine:
         return sorted(
             cards,
             key=lambda card: (card.rank, suit_order.get(card.suit, 9)),
+        )
+
+    @staticmethod
+    def _opening_deal_order(state: DoudizhuState, seat: int) -> list[str]:
+        orders = getattr(state, "opening_deal_card_ids", {})
+        return list(
+            orders.get(
+                seat,
+                [
+                    card.id
+                    for card in state.hands.get(seat, [])[:OPENING_HAND_SIZE]
+                ],
+            )
         )

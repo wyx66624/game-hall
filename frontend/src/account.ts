@@ -4,13 +4,23 @@ const LEGACY_ACCOUNT_TOKEN_KEY = 'avalon:account-token'
 export interface AccountProfile {
   id: string
   username: string
+  usernameMigrationRequired?: boolean
   playerName: string
-  nextRenameAt: string | null
   avatarType?: 'preset' | 'custom'
   avatarPreset?: AvatarPresetId
   avatarUrl?: string
+  email?: string | null
+  emailVerified?: boolean
   createdAt: string
   isGuest?: boolean
+}
+
+export const ACCOUNT_USERNAME_PATTERN = /^[A-Za-z0-9._@+-]+$/
+
+export function isValidAccountUsername(username: string): boolean {
+  return username.length >= 2
+    && username.length <= 50
+    && ACCOUNT_USERNAME_PATTERN.test(username)
 }
 
 export const AVATAR_PRESETS = [
@@ -38,6 +48,15 @@ interface AuthResponse {
   ok: boolean
   token: string
   account: AccountProfile
+}
+
+export interface PasswordResetCodeResult {
+  sent: boolean
+  message: string
+}
+
+export interface EmailCodeResult {
+  message: string
 }
 
 export function storedAccountToken(): string | null {
@@ -97,7 +116,13 @@ async function responseError(response: Response): Promise<Error> {
 
 export async function registerAccount(
   accessToken: string,
-  payload: { username: string; player_name: string; password: string },
+  payload: {
+    username: string
+    player_name: string
+    password: string
+    email?: string
+    email_code?: string
+  },
 ): Promise<AuthResponse> {
   const response = await authFetch('/api/auth/register', accessToken, {
     method: 'POST',
@@ -106,6 +131,23 @@ export async function registerAccount(
   })
   if (!response.ok) throw await responseError(response)
   return (await response.json()) as AuthResponse
+}
+
+export async function requestRegistrationEmailCode(
+  accessToken: string,
+  email: string,
+): Promise<EmailCodeResult> {
+  const response = await authFetch(
+    '/api/auth/register/email/code',
+    accessToken,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    },
+  )
+  if (!response.ok) throw await responseError(response)
+  return (await response.json()) as EmailCodeResult
 }
 
 export async function loginAccount(
@@ -119,6 +161,41 @@ export async function loginAccount(
   })
   if (!response.ok) throw await responseError(response)
   return (await response.json()) as AuthResponse
+}
+
+export async function requestPasswordResetCode(
+  accessToken: string,
+  identifier: string,
+): Promise<PasswordResetCodeResult> {
+  const response = await authFetch('/api/auth/password-reset/code', accessToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ identifier }),
+  })
+  if (!response.ok) throw await responseError(response)
+  return (await response.json()) as PasswordResetCodeResult
+}
+
+export async function confirmPasswordReset(
+  accessToken: string,
+  payload: { identifier: string; code: string; newPassword: string },
+): Promise<string> {
+  const response = await authFetch(
+    '/api/auth/password-reset/confirm',
+    accessToken,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        identifier: payload.identifier,
+        code: payload.code,
+        new_password: payload.newPassword,
+      }),
+    },
+  )
+  if (!response.ok) throw await responseError(response)
+  const data = (await response.json()) as { message: string }
+  return data.message
 }
 
 export async function createGuestSession(
@@ -179,6 +256,106 @@ export async function renamePlayer(
     account: AccountProfile
   }
   return data.account
+}
+
+export async function migrateAccountUsername(
+  accessToken: string,
+  token: string,
+  username: string,
+): Promise<AccountProfile> {
+  const response = await authFetch('/api/auth/me/username', accessToken, {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ username }),
+  })
+  if (!response.ok) throw await responseError(response)
+  const data = (await response.json()) as {
+    ok: boolean
+    account: AccountProfile
+  }
+  return data.account
+}
+
+export async function requestEmailBindingCode(
+  accessToken: string,
+  token: string,
+  email: string,
+): Promise<string> {
+  const response = await authFetch('/api/auth/me/email/code', accessToken, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ email }),
+  })
+  if (!response.ok) throw await responseError(response)
+  const data = (await response.json()) as { message: string }
+  return data.message
+}
+
+export async function verifyEmailBinding(
+  accessToken: string,
+  token: string,
+  email: string,
+  code: string,
+): Promise<{ account: AccountProfile; message: string }> {
+  const response = await authFetch('/api/auth/me/email/verify', accessToken, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ email, code }),
+  })
+  if (!response.ok) throw await responseError(response)
+  return (await response.json()) as {
+    account: AccountProfile
+    message: string
+  }
+}
+
+export async function requestEmailUnbindCode(
+  accessToken: string,
+  token: string,
+): Promise<EmailCodeResult> {
+  const response = await authFetch(
+    '/api/auth/me/email/unbind/code',
+    accessToken,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    },
+  )
+  if (!response.ok) throw await responseError(response)
+  return (await response.json()) as EmailCodeResult
+}
+
+export async function unbindEmail(
+  accessToken: string,
+  token: string,
+  code: string,
+): Promise<{ account: AccountProfile; message: string }> {
+  const response = await authFetch(
+    '/api/auth/me/email/unbind',
+    accessToken,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code }),
+    },
+  )
+  if (!response.ok) throw await responseError(response)
+  return (await response.json()) as {
+    account: AccountProfile
+    message: string
+  }
 }
 
 export async function selectAvatarPreset(

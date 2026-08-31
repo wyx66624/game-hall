@@ -6,7 +6,23 @@ import { useArcadeStore } from '../../stores/arcade'
 import type { ArcadeSnapshot } from '../../types/arcade'
 import XiangqiBoard from './XiangqiBoard.vue'
 
-function snapshot(turnPlayerId: string): ArcadeSnapshot {
+interface TestXiangqiGame {
+  board: Array<Array<string | null>>
+  hangingPieces: Array<{ row: number; column: number }>
+  legalMoves: Array<{
+    fromRow: number
+    fromColumn: number
+    toRow: number
+    toColumn: number
+    destinationAttacked?: boolean
+    destinationProtected?: boolean
+  }>
+}
+
+function snapshot(
+  turnPlayerId: string,
+  captureHintsEnabled = true,
+): ArcadeSnapshot {
   const board = Array.from({ length: 10 }, () =>
     Array<string | null>(9).fill(null),
   )
@@ -16,7 +32,7 @@ function snapshot(turnPlayerId: string): ArcadeSnapshot {
     roomCode: 'TEST',
     gameKey: 'xiangqi',
     gameName: '中国象棋',
-    options: {},
+    options: { captureHintsEnabled },
     phase: 'playing',
     hostId: 'p1',
     self: { id: 'p1', name: '玩家一', seat: 0 },
@@ -51,6 +67,7 @@ function snapshot(turnPlayerId: string): ArcadeSnapshot {
       lastMove: null,
       moveHistory: [],
       capturedPieces: [],
+      hangingPieces: [],
       legalMoves: [
         { fromRow: 9, fromColumn: 4, toRow: 8, toColumn: 4 },
       ],
@@ -72,9 +89,26 @@ describe('XiangqiBoard', () => {
     })
     const king = wrapper.findAll('.xiangqi-cell')[9 * 9 + 4]
 
-    expect(wrapper.find('.xiangqi-lines').exists()).toBe(true)
-    expect(wrapper.find('.palace-lines').exists()).toBe(true)
-    expect(wrapper.find('.xiangqi-grid').exists()).toBe(true)
+    const boardArt = wrapper.get('.xiangqi-board-art')
+    const boundary = wrapper.get('.xiangqi-board-boundary')
+
+    expect(boardArt.attributes('viewBox')).toBe('0 0 9 10')
+    expect(wrapper.find('.xiangqi-board-stage').exists()).toBe(true)
+    expect(wrapper.findAll('.xiangqi-lattice-lines')).toHaveLength(2)
+    expect(wrapper.find('.xiangqi-palace-lines').exists()).toBe(true)
+    expect(boundary.attributes()).toMatchObject({
+      x: '0.5',
+      y: '0.5',
+      width: '8',
+      height: '9',
+    })
+    expect(wrapper.findAll('.xiangqi-river-label text').map((node) => node.text())).toEqual([
+      '楚 河',
+      '汉 界',
+    ])
+    expect(wrapper.findAll('.xiangqi-position-mark')).toHaveLength(24)
+    expect(wrapper.findAll('[data-position="3-0"]')).toHaveLength(1)
+    expect(wrapper.findAll('[data-position="3-4"]')).toHaveLength(2)
     await king?.trigger('click')
 
     expect(king?.classes()).toContain('selected')
@@ -115,6 +149,7 @@ describe('XiangqiBoard', () => {
     const cells = wrapper.findAll('.xiangqi-cell')
     await cells[9 * 9 + 4]?.trigger('click')
     expect(cells[8 * 9 + 4]?.classes()).toContain('legal')
+    expect(cells[8 * 9 + 4]?.get('.xiangqi-hint-dot').classes()).toContain('is-green')
     await cells[8 * 9 + 4]?.trigger('click')
     expect(action).toHaveBeenCalledWith('move', {
       fromRow: 9,
@@ -122,6 +157,116 @@ describe('XiangqiBoard', () => {
       toRow: 8,
       toColumn: 4,
     })
+  })
+
+  it('keeps an unrooted enemy capture marked before and after selection', async () => {
+    const enabled = snapshot('p1')
+    const enabledGame = enabled.game as unknown as TestXiangqiGame
+    enabledGame.board[8][4] = 'bP'
+    enabledGame.hangingPieces.push({ row: 8, column: 4 })
+    const enabledWrapper = mount(XiangqiBoard, {
+      props: { snapshot: enabled },
+      global: { plugins: [createPinia()] },
+    })
+
+    const target = enabledWrapper.findAll('.xiangqi-cell')[8 * 9 + 4]
+    expect(target?.get('.xiangqi-hint-dot').classes()).toContain('is-red')
+    expect(target?.attributes('aria-label')).toContain('可吃无根卒')
+    expect(enabledWrapper.text()).not.toContain('吃子提醒')
+
+    await enabledWrapper.findAll('.xiangqi-cell')[9 * 9 + 4]?.trigger('click')
+    expect(target?.get('.xiangqi-hint-dot').classes()).toContain('is-red')
+  })
+
+  it('keeps an unrooted friendly piece marked at all times', async () => {
+    const current = snapshot('p1')
+    const currentGame = current.game as unknown as TestXiangqiGame
+    currentGame.board[8][3] = 'rP'
+    currentGame.hangingPieces.push({ row: 8, column: 3 })
+    const wrapper = mount(XiangqiBoard, {
+      props: { snapshot: current },
+      global: { plugins: [createPinia()] },
+    })
+    const friendlyTarget = () => wrapper.findAll('.xiangqi-cell')[8 * 9 + 3]
+
+    expect(friendlyTarget()?.get('.xiangqi-hint-dot').classes()).toContain('is-red')
+    expect(friendlyTarget()?.attributes('aria-label')).toContain('我方兵无根')
+
+    await wrapper.findAll('.xiangqi-cell')[9 * 9 + 4]?.trigger('click')
+    expect(friendlyTarget()?.get('.xiangqi-hint-dot').classes()).toContain('is-red')
+
+    const waiting = snapshot('p2')
+    const waitingGame = waiting.game as unknown as TestXiangqiGame
+    waitingGame.board[8][3] = 'rP'
+    waitingGame.hangingPieces.push({ row: 8, column: 3 })
+    await wrapper.setProps({ snapshot: waiting })
+    expect(friendlyTarget()?.get('.xiangqi-hint-dot').classes()).toContain('is-red')
+  })
+
+  it('hides rooted captures before selection and warns about an unrooted landing', async () => {
+    const protectedCapture = snapshot('p1')
+    const protectedGame = protectedCapture.game as unknown as TestXiangqiGame
+    protectedGame.board[8][4] = 'bP'
+    protectedGame.legalMoves[0].destinationAttacked = true
+    const protectedWrapper = mount(XiangqiBoard, {
+      props: { snapshot: protectedCapture },
+      global: { plugins: [createPinia()] },
+    })
+    const protectedTarget = protectedWrapper.findAll('.xiangqi-cell')[8 * 9 + 4]
+
+    expect(protectedTarget?.find('.xiangqi-hint-dot').exists()).toBe(false)
+    await protectedWrapper.findAll('.xiangqi-cell')[9 * 9 + 4]?.trigger('click')
+    expect(protectedTarget?.get('.xiangqi-hint-dot').classes()).toContain('is-red')
+  })
+
+  it('uses red only for an attacked unrooted move', async () => {
+    const unsafeMove = snapshot('p1')
+    const unsafeGame = unsafeMove.game as unknown as TestXiangqiGame
+    unsafeGame.legalMoves[0].destinationAttacked = true
+    unsafeGame.legalMoves[0].destinationProtected = false
+    const unsafeWrapper = mount(XiangqiBoard, {
+      props: { snapshot: unsafeMove },
+      global: { plugins: [createPinia()] },
+    })
+
+    await unsafeWrapper.findAll('.xiangqi-cell')[9 * 9 + 4]?.trigger('click')
+    expect(
+      unsafeWrapper.findAll('.xiangqi-cell')[8 * 9 + 4]
+        ?.get('.xiangqi-hint-dot').classes(),
+    ).toContain('is-red')
+
+    const rootedMove = snapshot('p1')
+    const rootedGame = rootedMove.game as unknown as TestXiangqiGame
+    rootedGame.legalMoves[0].destinationAttacked = true
+    rootedGame.legalMoves[0].destinationProtected = true
+    const rootedWrapper = mount(XiangqiBoard, {
+      props: { snapshot: rootedMove },
+      global: { plugins: [createPinia()] },
+    })
+
+    await rootedWrapper.findAll('.xiangqi-cell')[9 * 9 + 4]?.trigger('click')
+    expect(
+      rootedWrapper.findAll('.xiangqi-cell')[8 * 9 + 4]
+        ?.get('.xiangqi-hint-dot').classes(),
+    ).toContain('is-green')
+  })
+
+  it('hides unselected capture dots when the room reminder is disabled', async () => {
+
+    const disabled = snapshot('p1', false)
+    const disabledGame = disabled.game as unknown as TestXiangqiGame
+    disabledGame.board[8][4] = 'bP'
+    const disabledWrapper = mount(XiangqiBoard, {
+      props: { snapshot: disabled },
+      global: { plugins: [createPinia()] },
+    })
+    const disabledTarget = disabledWrapper.findAll('.xiangqi-cell')[8 * 9 + 4]
+
+    expect(disabledTarget?.find('.xiangqi-hint-dot').exists()).toBe(false)
+
+    await disabledWrapper.findAll('.xiangqi-cell')[9 * 9 + 4]?.trigger('click')
+    expect(disabledTarget?.classes()).toContain('legal')
+    expect(disabledTarget?.get('.xiangqi-hint-dot').classes()).toContain('is-green')
   })
 
   it('previews a touch destination before submitting it on the second tap', async () => {

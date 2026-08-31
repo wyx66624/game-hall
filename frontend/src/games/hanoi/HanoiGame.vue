@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Clock3, Lightbulb, MousePointerClick, RotateCcw, Sparkles } from '@lucide/vue'
+import { Lightbulb, MousePointerClick, RotateCcw, Sparkles } from '@lucide/vue'
 import { useArcadeStore } from '../../stores/arcade'
 import type { ArcadeSnapshot } from '../../types/arcade'
+import SoloMetricGrid from '../shared/solo/SoloMetricGrid.vue'
+import SoloResultCard from '../shared/solo/SoloResultCard.vue'
 
 interface HanoiView {
   discCount: number
@@ -179,12 +181,17 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="hanoi-game">
-    <header class="hanoi-metrics" aria-label="汉诺塔挑战状态">
-      <div><span>{{ game.discCount }}</span><small>挑战层数</small></div>
-      <div><span>{{ game.moves }} / {{ game.optimalMoves }}</span><small>当前 / 最少步数</small></div>
-      <div><span>{{ formatTime(elapsedMs) }}</span><small>挑战用时</small></div>
-      <div><span>{{ efficiency }}%</span><small>步数效率</small></div>
-    </header>
+    <SoloMetricGrid
+      class="hanoi-metrics"
+      aria-label="汉诺塔挑战状态"
+      :columns="4"
+      :items="[
+        { label: '挑战层数', value: game.discCount },
+        { label: '当前 / 最少步数', value: `${game.moves} / ${game.optimalMoves}` },
+        { label: '挑战用时', value: formatTime(elapsedMs) },
+        { label: '步数效率', value: `${efficiency}%`, tone: efficiency === 100 ? 'success' : 'default' },
+      ]"
+    />
 
     <section class="surface hanoi-board" :class="{ finished: snapshot.phase === 'finished' }">
       <div class="hanoi-board-glow" />
@@ -235,6 +242,7 @@ onBeforeUnmount(() => {
       <button
         v-if="snapshot.phase === 'playing'"
         type="button"
+        data-ui-interaction="lift"
         :disabled="arcade.busy"
         @click="resetChallenge"
       >
@@ -242,28 +250,26 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <section v-if="snapshot.phase === 'finished'" class="surface hanoi-result">
-      <span><Sparkles :size="22" />挑战完成</span>
-      <h2>{{ game.isOptimal ? '完美解法' : `${game.discCount} 层通关` }}</h2>
-      <p>{{ snapshot.winReason }}</p>
-      <div>
-        <span><b>{{ game.moves }}</b>实际步数</span>
-        <span><b>{{ game.optimalMoves }}</b>理论最少</span>
-        <span><b>{{ formatTime(game.elapsedMs) }}</b>完成时间</span>
-      </div>
-      <p v-if="!game.isOptimal" class="hanoi-result-tip">
-        <Lightbulb :size="16" />还可以减少 {{ game.moves - game.optimalMoves }} 步
-      </p>
-      <button
-        v-if="snapshot.actions.canRestart"
-        type="button"
-        class="primary-button"
-        :disabled="arcade.busy"
-        @click="restartChallenge"
-      >
-        <RotateCcw :size="18" />再挑战一次
-      </button>
-    </section>
+    <SoloResultCard
+      v-if="snapshot.phase === 'finished'"
+      class="hanoi-result"
+      eyebrow="挑战完成"
+      :title="game.isOptimal ? '完美解法' : `${game.discCount} 层通关`"
+      :description="snapshot.winReason"
+      :metrics="[
+        { label: '实际步数', value: game.moves, tone: game.isOptimal ? 'success' : 'default' },
+        { label: '理论最少', value: game.optimalMoves },
+        { label: '完成时间', value: formatTime(game.elapsedMs) },
+      ]"
+      :can-restart="snapshot.actions.canRestart"
+      :busy="arcade.busy"
+      @restart="restartChallenge"
+    >
+      <template #icon><Sparkles :size="22" /></template>
+      <template v-if="!game.isOptimal" #note>
+        <p class="hanoi-result-tip"><Lightbulb :size="16" />还可以减少 {{ game.moves - game.optimalMoves }} 步</p>
+      </template>
+    </SoloResultCard>
   </section>
 </template>
 
@@ -271,16 +277,16 @@ onBeforeUnmount(() => {
 .hanoi-game { width: min(100%, 920px); margin: 0 auto; display: grid; gap: 16px; }
 .hanoi-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; }
 .hanoi-metrics > div { min-width: 0; border: 1px solid var(--line); border-radius: 13px; padding: 12px 10px; background: var(--surface); text-align: center; }
-.hanoi-metrics span, .hanoi-metrics small { display: block; }.hanoi-metrics span { color: var(--gold); font-size: clamp(16px, 3vw, 20px); font-weight: 900; }.hanoi-metrics small { margin-top: 3px; color: var(--muted); font-size: 10px; }
+.hanoi-metrics span, .hanoi-metrics small { display: block; }.hanoi-metrics span { color: var(--accent); font-size: clamp(16px, 3vw, 20px); font-weight: 900; }.hanoi-metrics small { margin-top: 3px; color: var(--muted); font-size: 10px; }
 .hanoi-board { position: relative; min-height: clamp(330px, 52vw, 455px); padding: 24px clamp(8px, 2.5vw, 25px) 18px; overflow: hidden; }
-.hanoi-board-glow { position: absolute; inset: 0; pointer-events: none; background: radial-gradient(circle at 50% 104%, color-mix(in srgb, var(--gold) 16%, transparent), transparent 48%), linear-gradient(180deg, transparent 55%, #020d0e66); }
-.hanoi-board.finished { border-color: color-mix(in srgb, var(--gold) 58%, var(--line)); box-shadow: inset 0 0 50px color-mix(in srgb, var(--gold) 7%, transparent); }
-.hanoi-board.finished .hanoi-board-glow { background: radial-gradient(circle at 82% 58%, color-mix(in srgb, var(--gold) 20%, transparent), transparent 26%), radial-gradient(circle at 50% 104%, color-mix(in srgb, var(--gold) 18%, transparent), transparent 48%), linear-gradient(180deg, transparent 55%, #020d0e66); animation: finish-glow 2.2s ease-in-out infinite alternate; }
+.hanoi-board-glow { position: absolute; inset: 0; pointer-events: none; background: radial-gradient(circle at 50% 104%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 48%), linear-gradient(180deg, transparent 55%, color-mix(in srgb, var(--bg) 40%, transparent)); }
+.hanoi-board.finished { border-color: color-mix(in srgb, var(--accent) 58%, var(--line)); box-shadow: inset 0 0 50px color-mix(in srgb, var(--accent) 7%, transparent); }
+.hanoi-board.finished .hanoi-board-glow { background: radial-gradient(circle at 82% 58%, color-mix(in srgb, var(--accent) 20%, transparent), transparent 26%), radial-gradient(circle at 50% 104%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 48%), linear-gradient(180deg, transparent 55%, color-mix(in srgb, var(--bg) 40%, transparent)); animation: finish-glow 2.2s ease-in-out infinite alternate; }
 .hanoi-towers { position: absolute; inset: 18px clamp(5px, 2vw, 20px); display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(4px, 1.4vw, 14px); }
 .hanoi-tower { position: relative; min-width: 0; border: 1px solid transparent; border-radius: 18px; padding: 0; color: var(--text); background: transparent; transition: border-color .16s, background .16s, transform .16s; }
-.hanoi-tower:hover { background: #ffffff04; }.hanoi-tower.selected { border-color: color-mix(in srgb, var(--gold) 64%, transparent); background: color-mix(in srgb, var(--gold) 7%, transparent); transform: translateY(-2px); }.hanoi-tower.target:not(.selected) { border-color: #75c8aa44; background: #62c69b09; }.hanoi-tower.complete { background: linear-gradient(180deg, transparent, color-mix(in srgb, var(--gold) 9%, transparent)); }
-.hanoi-tower.selected .hanoi-disc.movable { filter: brightness(1.13); box-shadow: inset 0 2px 0 #ffffff70, inset 0 -4px 8px #0003, 0 0 0 3px color-mix(in srgb, var(--gold) 22%, transparent), 0 7px 18px #0008; transform: translateY(-4px); }
-.hanoi-tower.complete .tower-name { color: var(--gold); }
+.hanoi-tower:hover { background: color-mix(in srgb, var(--panel-highlight) 14%, transparent); }.hanoi-tower.selected { border-color: color-mix(in srgb, var(--accent) 64%, transparent); background: color-mix(in srgb, var(--accent) 7%, transparent); transform: translateY(-2px); }.hanoi-tower.target:not(.selected) { border-color: color-mix(in srgb, var(--green) 32%, transparent); background: color-mix(in srgb, var(--green) 4%, transparent); }.hanoi-tower.complete { background: linear-gradient(180deg, transparent, color-mix(in srgb, var(--accent) 9%, transparent)); }
+.hanoi-tower.selected .hanoi-disc.movable { filter: brightness(1.13); box-shadow: inset 0 2px 0 color-mix(in srgb, white 44%, transparent), inset 0 -4px 8px color-mix(in srgb, black 18%, transparent), 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent), 0 7px 18px color-mix(in srgb, var(--panel-shadow) 65%, transparent); transform: translateY(-4px); }
+.hanoi-tower.complete .tower-name { color: var(--accent); }
 .tower-name { position: absolute; z-index: 5; top: 8px; left: 50%; transform: translateX(-50%); color: var(--muted); font-size: 10px; font-weight: 850; letter-spacing: .09em; white-space: nowrap; }
 .tower-rod { position: absolute; z-index: 1; left: 50%; top: 54px; bottom: 34px; width: clamp(7px, 1.1vw, 11px); transform: translateX(-50%); border: 1px solid #d9a86c55; border-radius: 999px 999px 3px 3px; background: linear-gradient(90deg, #75502f, #d8a66a 45%, #795332); box-shadow: 0 8px 20px #0008; }
 .tower-base { position: absolute; z-index: 2; right: 2%; bottom: 23px; left: 2%; height: 16px; border: 1px solid #d9a86c55; border-radius: 999px; background: linear-gradient(180deg, #c58e52, #644326); box-shadow: 0 8px 18px #0008; }
@@ -291,8 +297,8 @@ onBeforeUnmount(() => {
 .hanoi-disc.movable { cursor: grab; }.hanoi-disc.movable:hover { filter: brightness(1.12); transform: translateY(-2px); }.hanoi-disc.movable:active { cursor: grabbing; }
 .hanoi-disc.just-moved { animation: disc-arrive .38s cubic-bezier(.2, .9, .25, 1.15); }
 .hanoi-guide { min-height: 66px; padding: 12px 14px; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 11px; align-items: center; }
-.hanoi-guide > span { width: 40px; aspect-ratio: 1; display: grid; place-items: center; border-radius: 12px; color: var(--gold); background: color-mix(in srgb, var(--gold) 11%, transparent); }.hanoi-guide p { min-width: 0; margin: 0; }.hanoi-guide strong, .hanoi-guide small { display: block; }.hanoi-guide strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.hanoi-guide small { margin-top: 3px; color: var(--muted); }.hanoi-guide button { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; color: var(--muted); background: #0002; font-weight: 800; }
-.hanoi-result { padding: 24px; display: grid; justify-items: center; gap: 8px; text-align: center; }.hanoi-result > span { display: flex; align-items: center; gap: 7px; color: #8fe0bd; font-weight: 850; }.hanoi-result h2 { margin: 3px 0 0; font-family: "Songti SC", "STSong", serif; font-size: clamp(32px, 7vw, 48px); }.hanoi-result > p { margin: 0; color: var(--muted); }.hanoi-result > div { width: min(100%, 520px); margin: 8px 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }.hanoi-result > div span { border: 1px solid var(--line); border-radius: 11px; padding: 11px 7px; color: var(--muted); font-size: 10px; }.hanoi-result > div b { display: block; margin-bottom: 3px; color: var(--gold); font-size: 16px; }.hanoi-result .hanoi-result-tip { display: flex; align-items: center; gap: 6px; color: var(--gold); }.hanoi-result .primary-button { margin-top: 8px; }
+.hanoi-guide > span { width: 40px; aspect-ratio: 1; display: grid; place-items: center; border-radius: 12px; color: var(--accent); background: color-mix(in srgb, var(--accent) 11%, transparent); }.hanoi-guide p { min-width: 0; margin: 0; }.hanoi-guide strong, .hanoi-guide small { display: block; }.hanoi-guide strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.hanoi-guide small { margin-top: 3px; color: var(--muted); }.hanoi-guide button { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; color: var(--muted); background: var(--surface-inset); font-weight: 800; }
+.hanoi-result { padding: 24px; display: grid; justify-items: center; gap: 8px; text-align: center; }.hanoi-result > span { display: flex; align-items: center; gap: 7px; color: var(--green); font-weight: 850; }.hanoi-result h2 { margin: 3px 0 0; font-family: "Songti SC", "STSong", serif; font-size: clamp(32px, 7vw, 48px); }.hanoi-result > p { margin: 0; color: var(--muted); }.hanoi-result > div { width: min(100%, 520px); margin: 8px 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }.hanoi-result > div span { border: 1px solid var(--line); border-radius: 11px; padding: 11px 7px; color: var(--muted); font-size: 10px; }.hanoi-result > div b { display: block; margin-bottom: 3px; color: var(--accent); font-size: 16px; }.hanoi-result .hanoi-result-tip { display: flex; align-items: center; gap: 6px; color: var(--accent); }.hanoi-result .ui-button--primary { margin-top: 8px; }
 @media (max-width: 620px) {
   .hanoi-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .hanoi-board { min-height: 360px; padding-inline: 4px; }

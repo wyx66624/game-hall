@@ -2,6 +2,23 @@ import { mount } from '@vue/test-utils'
 import MatchRequestPanel from './MatchRequestPanel.vue'
 
 describe('MatchRequestPanel', () => {
+  it('shows a scoring request and lets the opponent accept it', async () => {
+    const wrapper = mount(MatchRequestPanel, {
+      props: {
+        request: {
+          kind: 'score',
+          requesterId: 'p1',
+          requesterName: '玩家一',
+          isMine: false,
+        },
+      },
+    })
+
+    expect(wrapper.text()).toContain('玩家一申请点目')
+    await wrapper.get('.request-response-actions .accept').trigger('click')
+    expect(wrapper.emitted('resolve')).toEqual([[true]])
+  })
+
   it('confirms before requesting a table termination', async () => {
     const wrapper = mount(MatchRequestPanel, {
       props: {
@@ -14,7 +31,7 @@ describe('MatchRequestPanel', () => {
     expect(wrapper.get('.end-table-modal').text()).toContain('当前进度不会计入战绩')
     expect(wrapper.emitted('request')).toBeUndefined()
 
-    await wrapper.get('.end-table-modal-actions .danger').trigger('click')
+    await wrapper.get('.end-table-modal .confirm').trigger('click')
     expect(wrapper.emitted('request')).toEqual([['end_table']])
   })
 

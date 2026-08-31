@@ -66,7 +66,7 @@ function focusSibling(event: KeyboardEvent, index: number, offset: number) {
       <div>
         <small>BOARD GAME COLLECTION · {{ games.length ? `${games.length} PLUGINS` : 'PLUGIN READY' }}</small>
         <h1>桌游合集</h1>
-        <p>独立于现有 7 款联机游戏，专门承载可插拔桌游。</p>
+        <p>独立于内置与社区游戏，专门承载可插拔桌游。</p>
       </div>
       <button
         type="button"
@@ -121,7 +121,7 @@ function focusSibling(event: KeyboardEvent, index: number, offset: number) {
         <div class="empty-capabilities">
           <span><UsersRound :size="16" /> 独立人数配置</span>
           <span>独立规则与房间</span>
-          <span>不占用现有 7 款游戏</span>
+          <span>不占用现有游戏入口</span>
         </div>
       </div>
     </section>

@@ -10,12 +10,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from backend.app.games.base import GameEngine, GameRuleError
-
+from .bots import ArcadeBotService, BotAction
 from .models import (
     ArcadeChatMessage,
     ArcadeGameRequest,
+    ArcadeGameRequestKind,
     ArcadePlayer,
     ArcadeRoom,
+    ArcadeUndoEntry,
+    undo_entry_state,
     utc_now_iso,
 )
 
@@ -33,16 +36,38 @@ DISCONNECT_FORFEIT_GRACE = timedelta(minutes=10)
 HOST_TRANSFER_GRACE = timedelta(seconds=20)
 MAX_CHAT_LENGTH = 300
 MAX_CHAT_MESSAGES = 100
-UNDO_GAMES = {"gomoku", "xiangqi", "go"}
-DRAW_GAMES = {"gomoku", "xiangqi", "go"}
+MAX_ROOM_NAME_LENGTH = 20
 FIRST_PLAYER_MODES = {"random", "host"}
-UNDOABLE_ACTIONS = {
-    "gomoku": {"place", "pass"},
-    "xiangqi": {"move"},
-    "go": {"place", "pass"},
-}
 MAX_UNDO_HISTORY = 100
 ACTIVE_GAME_PHASES = {"setup", "playing", "bidding", "scoring"}
+
+
+def game_registration(game_key: str):
+    """Resolve game metadata lazily to keep engines independent of rooms."""
+    from backend.app.games.registry import game_registration as resolve
+
+    return resolve(game_key)
+
+
+def game_undo_actions(game_key: str) -> frozenset[str]:
+    definition = game_registration(game_key)
+    if definition is not None:
+        return definition.capabilities.undo_actions
+    return frozenset()
+
+
+def game_supports_undo(game_key: str) -> bool:
+    return bool(game_undo_actions(game_key))
+
+
+def game_supports_draw(game_key: str) -> bool:
+    definition = game_registration(game_key)
+    return bool(definition and definition.capabilities.draw_requests)
+
+
+def game_supports_score_request(game_key: str) -> bool:
+    definition = game_registration(game_key)
+    return bool(definition and definition.capabilities.score_requests)
 
 
 def request_voter_ids(
@@ -59,6 +84,18 @@ def request_voter_ids(
     if selector is None:
         return human_ids
     return human_ids & set(selector(room, kind))
+
+
+def can_undo_for_player(room: ArcadeRoom, player_id: str) -> bool:
+    if not room.undo_history:
+        return False
+    if not any(player.is_bot for player in room.players):
+        return True
+    return any(
+        isinstance(entry, ArcadeUndoEntry)
+        and entry.player_id == player_id
+        for entry in room.undo_history
+    )
 
 
 class ArcadeRoomError(ValueError):
@@ -87,6 +124,7 @@ class ArcadeRoomManager:
         self.engines = engines
         self.rooms: dict[str, ArcadeRoom] = {}
         self.rng = rng or random.SystemRandom()
+        self.bots = ArcadeBotService()
 
     def create_room(
         self,
@@ -97,6 +135,7 @@ class ArcadeRoomManager:
         avatar_url: str | None = None,
         *,
         is_guest: bool = False,
+        room_name: str | None = None,
     ) -> tuple[ArcadeRoom, ArcadePlayer, str]:
         engine = self.engine(game_key)
         self._ensure_account_available(account_id)
@@ -104,6 +143,9 @@ class ArcadeRoomManager:
         if is_guest and normalized_options.get("allowGuests") is False:
             raise ArcadeRoomError("游客只能创建允许游客加入的休闲房间")
         name = self._normalize_name(player_name)
+        normalized_room_name = self._normalize_room_name(room_name)
+        if normalized_room_name is None:
+            normalized_room_name = f"{name}的房间"
         code = self._new_code()
         token = secrets.token_urlsafe(32)
         player = ArcadePlayer(
@@ -121,6 +163,7 @@ class ArcadeRoomManager:
             host_id=player.id,
             players=[player],
             state=engine.initial_state(),
+            name=normalized_room_name,
             options=normalized_options,
             listed=normalized_options.get(
                 "listed", getattr(engine, "public_rooms", True)
@@ -327,6 +370,14 @@ class ArcadeRoomManager:
             raise ArcadeRoomError("房间中已有游客，不能关闭游客准入")
         if room.phase == "finished":
             self._prepare_lobby(room)
+        if any(player.is_bot for player in room.players):
+            candidate = copy.copy(room)
+            candidate.options = normalized
+            availability = self.bots.availability(candidate, engine)
+            if not availability.available:
+                raise ArcadeRoomError(
+                    availability.reason or "当前规则不支持 AI 玩家"
+                )
         room.options = normalized
         room.listed = normalized.get(
             "listed", getattr(engine, "public_rooms", True)
@@ -339,6 +390,12 @@ class ArcadeRoomManager:
             raise ArcadeRoomError("只有房主可以开始游戏")
         if room.phase != "lobby":
             raise ArcadeRoomError("当前不能开始游戏")
+        if any(player.is_bot for player in room.players):
+            availability = self.bots.availability(room, engine)
+            if not availability.available:
+                raise ArcadeRoomError(
+                    availability.reason or "当前规则不支持 AI 玩家"
+                )
         if not engine.min_players <= len(room.players) <= engine.max_players:
             if engine.min_players == engine.max_players:
                 raise ArcadeRoomError(f"该游戏需要 {engine.min_players} 名玩家")
@@ -356,6 +413,97 @@ class ArcadeRoomManager:
         payload: dict[str, Any],
     ) -> None:
         engine = self.engine(room.game_key)
+        if action == "add_ai":
+            self.add_ai_player(
+                room,
+                player_id,
+                difficulty=payload.get("difficulty"),
+            )
+            return
+        self._apply_game_action(room, engine, player_id, action, payload)
+        # Lightweight in-process bots can finish immediately. Engines that
+        # expose the asynchronous provider are driven by ArcadeRealtime after
+        # the room lock is released.
+        self._advance_ai_players(room, engine)
+
+    def add_ai_player(
+        self,
+        room: ArcadeRoom,
+        actor_id: str,
+        *,
+        difficulty: Any = None,
+    ) -> ArcadePlayer:
+        engine = self.engine(room.game_key)
+        if not self.bots.supports(engine):
+            raise ArcadeRoomError("这个游戏暂时没有接入 AI")
+        if room.phase != "lobby":
+            raise ArcadeRoomError("只能在等待房间添加 AI 玩家")
+        if room.host_id != actor_id:
+            raise ArcadeRoomError("只有房主可以添加 AI 玩家")
+        if len(room.players) >= engine.max_players:
+            raise ArcadeRoomError("房间已经满员")
+        availability = self.bots.availability(room, engine)
+        if not availability.available:
+            raise ArcadeRoomError(
+                availability.reason or "当前规则不支持 AI 玩家"
+            )
+        if difficulty is not None and not isinstance(difficulty, str):
+            raise ArcadeRoomError("AI 难度格式不正确")
+        try:
+            player = self.bots.add_player(
+                room,
+                engine,
+                difficulty=difficulty,
+            )
+        except ValueError as error:
+            raise ArcadeRoomError(str(error)) from error
+        room.revision += 1
+        return player
+
+    def apply_bot_action(
+        self,
+        room: ArcadeRoom,
+        selected: BotAction,
+    ) -> None:
+        self._apply_bot_action(room, self.engine(room.game_key), selected)
+
+    def _advance_ai_players(
+        self,
+        room: ArcadeRoom,
+        engine: GameEngine,
+    ) -> int:
+        return self.bots.advance(
+            room,
+            engine,
+            lambda selected: self._apply_bot_action(
+                room,
+                engine,
+                selected,
+            ),
+        )
+
+    def _apply_bot_action(
+        self,
+        room: ArcadeRoom,
+        engine: GameEngine,
+        selected: BotAction,
+    ) -> None:
+        self._apply_game_action(
+            room,
+            engine,
+            selected.player_id,
+            selected.action,
+            dict(selected.payload),
+        )
+
+    def _apply_game_action(
+        self,
+        room: ArcadeRoom,
+        engine: GameEngine,
+        player_id: str,
+        action: str,
+        payload: dict[str, Any],
+    ) -> None:
         allowed_phases = getattr(engine, "action_phases", ACTIVE_GAME_PHASES)
         if room.phase not in allowed_phases:
             raise ArcadeRoomError("当前不能进行这个操作")
@@ -363,8 +511,7 @@ class ArcadeRoomManager:
             raise ArcadeRoomError("请先处理当前申请")
         player = room.player(player_id)
         should_track_undo = (
-            room.game_key in UNDO_GAMES
-            and action in UNDOABLE_ACTIONS[room.game_key]
+            action in game_undo_actions(room.game_key)
             and room.phase == "playing"
         )
         undo_guard = getattr(engine, "should_track_undo", None)
@@ -373,7 +520,9 @@ class ArcadeRoomManager:
         previous_state = copy.deepcopy(room.state) if should_track_undo else None
         engine.act(room, player, action, payload)
         if previous_state is not None:
-            room.undo_history.append(previous_state)
+            room.undo_history.append(
+                ArcadeUndoEntry(player_id=player.id, state=previous_state)
+            )
             room.undo_history = room.undo_history[-MAX_UNDO_HISTORY:]
         room.pending_request = None
         room.revision += 1
@@ -396,9 +545,13 @@ class ArcadeRoomManager:
             )
             restart_handler(room, player)
             room.revision += 1
+            self._advance_ai_players(room, engine)
             return
         room.rematch_ready_ids.add(actor_id)
-        if room.rematch_ready_ids == {player.id for player in room.players}:
+        required_ids = {
+            member.id for member in room.players if not member.is_bot
+        }
+        if required_ids <= room.rematch_ready_ids:
             self._start_round(
                 room,
                 engine,
@@ -427,7 +580,10 @@ class ArcadeRoomManager:
         return message
 
     def request_game_action(
-        self, room: ArcadeRoom, player_id: str, kind: str
+        self,
+        room: ArcadeRoom,
+        player_id: str,
+        kind: ArcadeGameRequestKind,
     ) -> bool:
         player = room.player(player_id)
         engine = self.engine(room.game_key)
@@ -436,19 +592,26 @@ class ArcadeRoomManager:
         if kind == "undo":
             if room.phase != "playing":
                 raise ArcadeRoomError("当前不能发起这个申请")
-            if room.game_key not in UNDO_GAMES:
+            if not game_supports_undo(room.game_key):
                 raise ArcadeRoomError("这个游戏不支持悔棋")
             if not room.options.get("allowUndo", True):
                 raise ArcadeRoomError("本房间没有开启悔棋")
-            if not room.undo_history:
+            if not can_undo_for_player(room, player.id):
                 raise ArcadeRoomError("当前还没有可以撤回的操作")
         elif kind == "draw":
             if room.phase != "playing":
                 raise ArcadeRoomError("当前不能发起这个申请")
-            if room.game_key not in DRAW_GAMES:
+            if not game_supports_draw(room.game_key):
                 raise ArcadeRoomError("这个游戏不支持和棋申请")
             if not room.options.get("allowDraw", True):
                 raise ArcadeRoomError("本房间没有开启和棋申请")
+        elif kind == "score":
+            if room.phase != "playing":
+                raise ArcadeRoomError("当前不能发起这个申请")
+            if not game_supports_score_request(room.game_key):
+                raise ArcadeRoomError("这个游戏不支持点目申请")
+            if not callable(getattr(engine, "accept_score_request", None)):
+                raise ArcadeRoomError("这个游戏没有实现点目申请")
         elif kind == "end_table":
             if engine.max_players <= 1:
                 raise ArcadeRoomError("单人挑战不需要申请结束本桌")
@@ -458,16 +621,28 @@ class ArcadeRoomManager:
                 raise ArcadeRoomError("只有仍在本桌的玩家可以发起申请")
         else:
             raise ArcadeRoomError("不支持这个申请")
-        room.pending_request = ArcadeGameRequest(
+        if kind == "undo" and any(
+            member.is_bot for member in room.players if member.id != player.id
+        ):
+            self._undo_to_before_player_action(room, player.id)
+            room.revision += 1
+            return False
+        request = ArcadeGameRequest(
             kind=kind,
             requester_id=player_id,
             approved_player_ids={player.id},
         )
-        if kind == "end_table" and request_voter_ids(room, engine, kind) <= {
-            player.id
-        }:
-            self._prepare_lobby(room)
-            return True
+        room.pending_request = request
+        if kind in {"score", "end_table"} and request_voter_ids(
+            room,
+            engine,
+            kind,
+        ) <= {player.id}:
+            return self._complete_game_request(
+                room,
+                engine,
+                request,
+            )
         room.revision += 1
         return False
 
@@ -499,18 +674,51 @@ class ArcadeRoomManager:
             room.revision += 1
             return False
 
+        return self._complete_game_request(room, engine, request)
+
+    def _complete_game_request(
+        self,
+        room: ArcadeRoom,
+        engine: GameEngine,
+        request: ArcadeGameRequest,
+    ) -> bool:
         room.pending_request = None
         if request.kind == "draw":
             room.finish("draw", [], "双方同意和棋")
         elif request.kind == "undo":
             if not room.undo_history:
                 raise ArcadeRoomError("当前没有可以撤回的操作")
-            room.state = room.undo_history.pop()
+            room.state = undo_entry_state(room.undo_history.pop())
+        elif request.kind == "score":
+            handler = getattr(engine, "accept_score_request", None)
+            if not callable(handler):
+                raise ArcadeRoomError("这个游戏没有实现点目申请")
+            handler(room)
         elif request.kind == "end_table":
             self._prepare_lobby(room)
             return True
+        else:
+            raise ArcadeRoomError("不支持这个申请")
         room.revision += 1
         return False
+
+    @staticmethod
+    def _undo_to_before_player_action(
+        room: ArcadeRoom, player_id: str
+    ) -> None:
+        target_index = next(
+            (
+                index
+                for index in range(len(room.undo_history) - 1, -1, -1)
+                if isinstance(room.undo_history[index], ArcadeUndoEntry)
+                and room.undo_history[index].player_id == player_id
+            ),
+            None,
+        )
+        if target_index is None:
+            raise ArcadeRoomError("当前还没有可以撤回的操作")
+        while len(room.undo_history) > target_index:
+            room.state = undo_entry_state(room.undo_history.pop())
 
     def get_room(self, code: str) -> ArcadeRoom:
         normalized = code.strip().upper()
@@ -710,6 +918,7 @@ class ArcadeRoomManager:
             player.disconnect_forfeited = False
             player.left_room = False
         engine.start(room)
+        self._advance_ai_players(room, engine)
 
     def _prepare_lobby(self, room: ArcadeRoom) -> None:
         room.state = self.engine(room.game_key).initial_state()
@@ -865,28 +1074,63 @@ class ArcadeRoomManager:
         return normalized
 
     @staticmethod
+    def _normalize_room_name(name: str | None) -> str | None:
+        if name is None:
+            return None
+        normalized = " ".join(name.strip().split())
+        if not normalized:
+            return None
+        if len(normalized) > MAX_ROOM_NAME_LENGTH:
+            raise ArcadeRoomError(
+                f"房间名称最多 {MAX_ROOM_NAME_LENGTH} 个字符"
+            )
+        return normalized
+
+    @staticmethod
     def _room_options(
         engine: GameEngine, options: dict[str, Any]
     ) -> dict[str, Any]:
         normalized: dict[str, Any] = {}
+        definition = game_registration(engine.key)
+        if definition is not None and not definition.capabilities.spectators:
+            allow_spectators = False
+        else:
+            allow_spectators = options.get("allowSpectators", True)
+            if not isinstance(allow_spectators, bool):
+                raise ArcadeRoomError("观战设置格式不正确")
+        normalized["allowSpectators"] = allow_spectators
         if engine.max_players > 1:
-            allow_guests = options.get("allowGuests", True)
-            if not isinstance(allow_guests, bool):
-                raise ArcadeRoomError("游客准入设置格式不正确")
+            supports_guests = (
+                definition.capabilities.guests
+                if definition is not None
+                else True
+            )
+            if supports_guests:
+                allow_guests = options.get("allowGuests", True)
+                if not isinstance(allow_guests, bool):
+                    raise ArcadeRoomError("游客准入设置格式不正确")
+            else:
+                allow_guests = False
             normalized["allowGuests"] = allow_guests
-        if engine.max_players > 1 and getattr(engine, "uses_first_player", True):
+        supports_first_player = (
+            definition.capabilities.first_player
+            if definition is not None
+            else getattr(engine, "uses_first_player", True)
+        )
+        if engine.max_players > 1 and supports_first_player:
             first_player = options.get("firstPlayer", "random")
             if first_player not in FIRST_PLAYER_MODES:
                 raise ArcadeRoomError("请选择随机先手或房主先手")
             normalized["firstPlayer"] = first_player
-        if engine.key in UNDO_GAMES:
+        if game_supports_undo(engine.key):
             allow_undo = options.get("allowUndo", True)
-            allow_draw = options.get("allowDraw", True)
-            if not isinstance(allow_undo, bool) or not isinstance(
-                allow_draw, bool
-            ):
-                raise ArcadeRoomError("协商规则格式不正确")
+            if not isinstance(allow_undo, bool):
+                raise ArcadeRoomError("悔棋设置格式不正确")
             normalized["allowUndo"] = allow_undo
+        if game_supports_draw(engine.key):
+            allow_draw = options.get("allowDraw", True)
+            if not isinstance(allow_draw, bool):
+                raise ArcadeRoomError("和棋设置格式不正确")
             normalized["allowDraw"] = allow_draw
         normalizer = getattr(engine, "room_options", None)
         if normalizer is not None:

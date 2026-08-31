@@ -33,7 +33,7 @@ describe('BoardGameCollection', () => {
     expect(wrapper.findAll('.empty-cartridge-row > span')).toHaveLength(3)
     expect(wrapper.findAll('.switch-game-tile')).toHaveLength(0)
     expect(wrapper.text()).toContain('当前还没有安装桌游插件')
-    expect(wrapper.text()).toContain('不占用现有 7 款游戏')
+    expect(wrapper.text()).toContain('不占用现有游戏入口')
     expect(wrapper.text()).not.toContain('阿瓦隆')
     expect(wrapper.text()).not.toContain('五子棋')
   })

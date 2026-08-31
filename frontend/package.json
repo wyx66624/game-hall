@@ -4,9 +4,13 @@
   "version": "0.2.0",
   "type": "module",
   "scripts": {
-    "plugins:sync": "node scripts/generate-plugin-registry.mjs",
+    "plugins:verify-boundaries": "node scripts/verify-plugin-boundaries.mjs",
+    "plugins:sync": "npm run plugins:verify-boundaries && node scripts/generate-plugin-registry.mjs",
     "dev": "npm run plugins:sync && vite",
-    "build": "npm run plugins:sync && vue-tsc -b && vite build",
+    "build": "npm run plugins:sync && vue-tsc -b && npm run verify:game-icons && vite build && npm run verify:theme-selectors && npm run verify:theme-contrast",
+    "verify:game-icons": "node scripts/verify-game-icons.mjs",
+    "verify:theme-selectors": "node scripts/verify-theme-selectors.mjs",
+    "verify:theme-contrast": "node scripts/verify-theme-contrast.mjs",
     "test": "npm run plugins:sync && vitest",
     "test:run": "npm run plugins:sync && vitest run",
     "smoke:arcade": "node scripts/arcade-smoke.mjs"

@@ -122,8 +122,8 @@ def build_player_view(
             )
             if room.settings.shadow_merlin_enabled:
                 role_description += (
-                    " 邪恶累计两次任务失败后会触发祓影议庭提案；"
-                    "议庭若开启，你可以选择发动一次刺杀或放弃刺杀并"
+                    " 邪恶累计两次任务失败后会强制开启祓影议庭；"
+                    "你可以选择发动一次刺杀或放弃刺杀并"
                     "结算祓影票。只有你可以发动刺杀并选择刺杀目标。"
                 )
         if (
@@ -247,9 +247,6 @@ def build_player_view(
         "canEarlyAssassinate": room.settings.early_assassination_enabled
         and room.phase in EARLY_ASSASSINATION_PHASES
         and viewer.role == Role.ASSASSIN,
-        "canAddAiPlayer": room.phase == Phase.LOBBY
-        and viewer.id == room.host_id
-        and player_count < 10,
         "canRestart": room.phase == Phase.GAME_OVER
         and viewer.id == room.host_id,
     }

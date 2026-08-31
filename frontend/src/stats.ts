@@ -13,6 +13,8 @@ export interface StatsSummary {
   evilWins: number
   bestMs: number | null
   averageMs: number | null
+  bestScore?: number | null
+  averageScore?: number | null
   missionRouteGames?: number
   recruitmentAttempts?: number
   recruitmentHits?: number
@@ -39,6 +41,7 @@ export interface MatchHistoryItem {
   won: boolean
   outcome: MatchOutcome
   scoreMs: number | null
+  scoreValue?: number | null
   gameMode?: string | null
 }
 
@@ -124,6 +127,7 @@ export interface MatchDetail {
       disc_count?: number
       moves?: number
       elapsed_ms?: number
+      duration_ms?: number
       mistakes?: number
       difficulty?: string
       rows?: number
@@ -132,6 +136,15 @@ export interface MatchDetail {
       revealed_count?: number
       flagged_count?: number
       result?: string
+      score?: number
+      lines?: number
+      level?: number
+      pieces?: number
+      deepest_floor?: number
+      health?: number
+      input_count?: number
+      pulse_count?: number
+      collision_kind?: string | null
     }
   }
 }
@@ -145,8 +158,32 @@ export interface LeaderboardEntry {
   wins: number
   draws: number
   winRate: number
-  bestMs?: number
-  averageMs?: number
+  bestMs: number | null
+  averageMs: number | null
+  bestScore: number | null
+  averageScore: number | null
+}
+
+type LeaderboardEntryPayload = Omit<
+  LeaderboardEntry,
+  'bestMs' | 'averageMs' | 'bestScore' | 'averageScore'
+> & Partial<Pick<
+  LeaderboardEntry,
+  'bestMs' | 'averageMs' | 'bestScore' | 'averageScore'
+>>
+
+function finiteNumberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function normalizeLeaderboardEntry(entry: LeaderboardEntryPayload): LeaderboardEntry {
+  return {
+    ...entry,
+    bestMs: finiteNumberOrNull(entry.bestMs),
+    averageMs: finiteNumberOrNull(entry.averageMs),
+    bestScore: finiteNumberOrNull(entry.bestScore),
+    averageScore: finiteNumberOrNull(entry.averageScore),
+  }
 }
 
 async function statsRequest<T>(path: string): Promise<T> {
@@ -180,7 +217,11 @@ async function statsRequest<T>(path: string): Promise<T> {
   return (await response.json()) as T
 }
 
-export async function loadPersonalStats(gameKey?: string, gameMode?: string): Promise<{
+export async function loadPersonalStats(
+  gameKey?: string,
+  gameMode?: string,
+  gameVariant?: string,
+): Promise<{
   summary: StatsSummary
   history: MatchHistoryItem[]
 }> {
@@ -191,6 +232,7 @@ export async function loadPersonalStats(gameKey?: string, gameMode?: string): Pr
   }>(`/api/stats/me${gameKey ? `?${new URLSearchParams({
     game: gameKey,
     ...(gameMode ? { mode: gameMode } : {}),
+    ...(gameVariant ? { variant: gameVariant } : {}),
   }).toString()}` : ''}`)
   return { summary: response.summary, history: response.history }
 }
@@ -202,13 +244,18 @@ export async function loadMatchDetail(matchId: string): Promise<MatchDetail> {
   return response.match
 }
 
-export async function loadLeaderboard(gameKey: string, gameMode?: string): Promise<LeaderboardEntry[]> {
+export async function loadLeaderboard(
+  gameKey: string,
+  gameMode?: string,
+  gameVariant?: string,
+): Promise<LeaderboardEntry[]> {
   const response = await statsRequest<{
     ok: boolean
-    players: LeaderboardEntry[]
+    players: LeaderboardEntryPayload[]
   }>(`/api/leaderboard?${new URLSearchParams({
     game: gameKey,
     ...(gameMode ? { mode: gameMode } : {}),
+    ...(gameVariant ? { variant: gameVariant } : {}),
   }).toString()}`)
-  return response.players
+  return response.players.map(normalizeLeaderboardEntry)
 }

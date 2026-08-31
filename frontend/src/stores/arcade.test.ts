@@ -1,10 +1,15 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ArcadeSnapshot } from '../types/arcade'
+import type {
+  ArcadeRealtimeFrame,
+  ArcadeSnapshot,
+  ArcadeSpectatorFrame,
+} from '../types/arcade'
 
 const socketMocks = vi.hoisted(() => ({
   emitWithAck: vi.fn(),
   socket: {
+    emit: vi.fn(),
     on: vi.fn(),
   },
 }))
@@ -112,6 +117,23 @@ describe('arcade room store', () => {
     expect(arcade.activeRoomCode).toBe('A1B2')
   })
 
+  it('sends a custom room name when creating a room', async () => {
+    socketMocks.emitWithAck.mockResolvedValue({
+      ok: true,
+      roomCode: 'NAME',
+      playerId: 'player-name',
+      resumeToken: 'resume-token-for-player-name',
+    })
+    const arcade = useArcadeStore()
+
+    expect(await arcade.createRoom('avalon', {}, '  暗流议会  ')).toBe(true)
+    expect(socketMocks.emitWithAck).toHaveBeenCalledWith('arcade:create', {
+      game_key: 'avalon',
+      options: {},
+      room_name: '暗流议会',
+    })
+  })
+
   it('discovers the existing room after a new login connects', async () => {
     socketMocks.emitWithAck.mockResolvedValue({
       ok: true,
@@ -199,5 +221,180 @@ describe('arcade room store', () => {
       action: 'tap',
       payload: { value: 1 },
     })
+  })
+
+  it('keeps only monotonic realtime frames for the active room', () => {
+    const arcade = useArcadeStore()
+    arcade.snapshot = {
+      roomCode: 'PUSH',
+      revision: 5,
+      phase: 'playing',
+    } as ArcadeSnapshot
+    arcade.init()
+    const receiveFrame = socketHandler<ArcadeRealtimeFrame>('arcade:frame')
+
+    receiveFrame?.({ roomCode: 'PUSH', revision: 6, tick: 12 })
+    receiveFrame?.({ roomCode: 'OTHER', revision: 7, tick: 20 })
+    receiveFrame?.({ roomCode: 'PUSH', revision: 8, tick: 11 })
+
+    expect(arcade.realtimeFrame).toEqual({
+      roomCode: 'PUSH',
+      revision: 6,
+      tick: 12,
+    })
+
+    socketHandler<ArcadeSnapshot>('arcade:snapshot')?.({
+      roomCode: 'PUSH',
+      revision: 9,
+      phase: 'finished',
+    } as ArcadeSnapshot)
+    expect(arcade.realtimeFrame).toBeNull()
+  })
+
+  it('sends realtime input on the low-latency channel without setting busy', async () => {
+    socketMocks.emitWithAck.mockResolvedValue({ ok: true, accepted: true })
+    const arcade = useArcadeStore()
+
+    expect(await arcade.realtimeInput(42, 24)).toBe(true)
+    expect(arcade.busy).toBe(false)
+    expect(socketMocks.emitWithAck).toHaveBeenCalledWith('arcade:input', {
+      sequence: 42,
+      input_mask: 24,
+    })
+  })
+
+  it('publishes and accepts fixed-target local game spectator frames', () => {
+    const arcade = useArcadeStore()
+    arcade.snapshot = {
+      roomCode: 'LOCAL',
+      gameKey: 'reaction',
+      revision: 4,
+      roundNumber: 2,
+      phase: 'playing',
+      self: { id: 'player-1', name: '测试者', seat: 0 },
+      viewer: {
+        mode: 'player',
+        id: 'player-1',
+        name: '测试者',
+        targetPlayerId: 'player-1',
+      },
+      spectators: [{
+        id: 'watcher-1',
+        name: '观众',
+        targetPlayerId: 'player-1',
+        targetPlayerName: '测试者',
+      }],
+    } as ArcadeSnapshot
+
+    expect(arcade.publishSpectatorFrame(3, { stage: 'ready' })).toBe(true)
+    expect(socketMocks.socket.emit).toHaveBeenCalledWith(
+      'arcade:spectator:frame',
+      { sequence: 3, state: { stage: 'ready' } },
+    )
+
+    arcade.snapshot = {
+      ...arcade.snapshot,
+      viewer: {
+        mode: 'spectator',
+        id: 'watcher-1',
+        name: '观众',
+        targetPlayerId: 'player-1',
+      },
+    } as ArcadeSnapshot
+    arcade.init()
+    const receiveFrame = socketHandler<ArcadeSpectatorFrame>(
+      'arcade:spectator:frame',
+    )
+    receiveFrame?.({
+      roomCode: 'LOCAL',
+      gameKey: 'reaction',
+      roundNumber: 2,
+      targetPlayerId: 'player-1',
+      sequence: 4,
+      state: { stage: 'waiting' },
+    })
+    receiveFrame?.({
+      roomCode: 'LOCAL',
+      gameKey: 'reaction',
+      roundNumber: 2,
+      targetPlayerId: 'other-player',
+      sequence: 5,
+      state: { stage: 'finished' },
+    })
+
+    expect(arcade.spectatorFrame?.state).toEqual({ stage: 'waiting' })
+    expect(arcade.publishSpectatorFrame(6, { stage: 'ready' })).toBe(false)
+  })
+
+  it('enters a fixed first-person watch session and blocks game actions', async () => {
+    socketMocks.emitWithAck.mockResolvedValue({
+      ok: true,
+      roomCode: 'EYES',
+      gameKey: 'doudizhu',
+      spectatorId: 'watcher-1',
+      targetPlayerId: 'player-2',
+    })
+    const arcade = useArcadeStore()
+
+    expect(await arcade.watchRoom('doudizhu', 'eyes', 'player-2')).toBe(true)
+    expect(arcade.isSpectating).toBe(true)
+    expect(JSON.parse(localStorage.getItem(SESSION_KEY) ?? '{}')).toEqual({
+      mode: 'spectator',
+      gameKey: 'doudizhu',
+      roomCode: 'EYES',
+      targetPlayerId: 'player-2',
+    })
+
+    socketMocks.emitWithAck.mockClear()
+    expect(await arcade.actionWithResult('play', { cards: ['a'] })).toBe(false)
+    expect(socketMocks.emitWithAck).not.toHaveBeenCalled()
+    expect(arcade.error).toContain('观战模式')
+  })
+
+  it('restores a spectator view after reconnecting', async () => {
+    localStorage.setItem(SESSION_KEY, JSON.stringify({
+      mode: 'spectator',
+      gameKey: 'poker',
+      roomCode: 'LOOK',
+      targetPlayerId: 'player-3',
+    }))
+    socketMocks.emitWithAck.mockResolvedValue({
+      ok: true,
+      roomCode: 'LOOK',
+      gameKey: 'poker',
+      spectatorId: 'watcher-2',
+      targetPlayerId: 'player-3',
+    })
+    const arcade = useArcadeStore()
+    arcade.init()
+
+    await connectHandler()?.()
+
+    expect(socketMocks.emitWithAck).toHaveBeenCalledWith('arcade:watch', {
+      game_key: 'poker',
+      room_code: 'LOOK',
+      target_id: 'player-3',
+    })
+    expect(arcade.activeRoomCode).toBe('LOOK')
+    expect(arcade.isSpectating).toBe(true)
+  })
+
+  it('clears the spectator session when the watched room ends', () => {
+    localStorage.setItem(SESSION_KEY, JSON.stringify({
+      mode: 'spectator',
+      gameKey: 'go',
+      roomCode: 'VIEW',
+      targetPlayerId: 'player-1',
+    }))
+    const arcade = useArcadeStore()
+    arcade.init()
+
+    socketHandler<{ roomCode: string; message: string }>('arcade:watch:ended')?.({
+      roomCode: 'VIEW',
+      message: '观战结束',
+    })
+
+    expect(arcade.activeRoomCode).toBeNull()
+    expect(arcade.error).toBe('观战结束')
   })
 })

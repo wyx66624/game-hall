@@ -6,6 +6,7 @@ from sqlalchemy import (
     JSON,
     Boolean,
     Column,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -40,9 +41,9 @@ users = Table(
     Column("username", String(64), nullable=False),
     Column("username_key", String(192), nullable=False, unique=True),
     Column("player_name", String(12), nullable=False),
+    Column("player_name_key", String(24), nullable=False, unique=True),
     Column("password_salt", LargeBinary(32), nullable=False),
     Column("password_hash", LargeBinary(64), nullable=False),
-    Column("player_name_changed_at", DateTime(), nullable=True),
     Column(
         "avatar_preset",
         String(32),
@@ -56,22 +57,12 @@ users = Table(
         LargeBinary().with_variant(MEDIUMBLOB(), "mysql"),
         nullable=True,
     ),
+    Column("email", String(254), nullable=True),
+    Column("email_key", String(254), nullable=True),
+    Column("email_verified_at", DateTime(), nullable=True),
     Column("created_at", DateTime(), nullable=False),
 )
-
-player_name_claims = Table(
-    "player_name_claims",
-    metadata,
-    Column("name_key", String(24), primary_key=True),
-    Column(
-        "account_id",
-        String(32),
-        ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=False,
-    ),
-    Column("claimed_at", DateTime(), nullable=False),
-)
-Index("ix_player_name_claims_account_id", player_name_claims.c.account_id)
+Index("ux_users_email_key", users.c.email_key, unique=True)
 
 account_sessions = Table(
     "account_sessions",
@@ -90,6 +81,70 @@ Index(
     "ux_account_sessions_account_id",
     account_sessions.c.account_id,
     unique=True,
+)
+
+email_verification_challenges = Table(
+    "email_verification_challenges",
+    metadata,
+    Column("id", String(32), primary_key=True),
+    Column(
+        "account_id",
+        String(32),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("purpose", String(24), nullable=False),
+    Column("email", String(254), nullable=False),
+    Column("email_key", String(254), nullable=False),
+    Column("code_salt", LargeBinary(32), nullable=False),
+    Column("code_hash", LargeBinary(64), nullable=False),
+    Column("expires_at", DateTime(), nullable=False),
+    Column("failed_attempts", Integer(), nullable=False, default=0),
+    Column("consumed_at", DateTime(), nullable=True),
+    Column("created_at", DateTime(), nullable=False),
+)
+Index(
+    "ix_email_challenges_account_purpose_created",
+    email_verification_challenges.c.account_id,
+    email_verification_challenges.c.purpose,
+    email_verification_challenges.c.created_at,
+)
+Index(
+    "ix_email_challenges_expires_at",
+    email_verification_challenges.c.expires_at,
+)
+
+registration_email_challenges = Table(
+    "registration_email_challenges",
+    metadata,
+    Column("id", String(32), primary_key=True),
+    Column("email", String(254), nullable=False),
+    Column("email_key", String(254), nullable=False),
+    Column("code_salt", LargeBinary(32), nullable=False),
+    Column("code_hash", LargeBinary(64), nullable=False),
+    Column("expires_at", DateTime(), nullable=False),
+    Column("failed_attempts", Integer(), nullable=False, default=0),
+    Column("consumed_at", DateTime(), nullable=True),
+    Column("created_at", DateTime(), nullable=False),
+)
+Index(
+    "ix_registration_email_challenges_email_created",
+    registration_email_challenges.c.email_key,
+    registration_email_challenges.c.created_at,
+)
+Index(
+    "ix_registration_email_challenges_expires_at",
+    registration_email_challenges.c.expires_at,
+)
+
+email_send_quotas = Table(
+    "email_send_quotas",
+    metadata,
+    Column("scope", String(16), primary_key=True),
+    Column("scope_key", String(64), primary_key=True),
+    Column("quota_day", Date(), primary_key=True),
+    Column("send_count", Integer(), nullable=False, default=0),
+    Column("updated_at", DateTime(), nullable=False),
 )
 
 games = Table(
@@ -160,7 +215,7 @@ match_players = Table(
     Column("won", Boolean(), nullable=False),
     Column("outcome", String(16), nullable=False),
     Column("is_host", Boolean(), nullable=False),
-    Column("score_ms", Integer(), nullable=True),
+    Column("score_value", Integer(), nullable=True),
 )
 Index("ix_match_players_account_match", match_players.c.account_id, match_players.c.match_id)
 

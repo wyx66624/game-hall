@@ -1,15 +1,23 @@
 export type BuiltinArcadeGameKey =
   | 'avalon'
+  | 'departed_suspicion'
+  | 'one_night_werewolf'
   | 'gomoku'
   | 'xiangqi'
+  | 'chess'
   | 'go'
   | 'poker'
   | 'doudizhu'
   | 'junqi'
+  | 'pixel_push'
   | 'reaction'
+  | 'deep_shaft'
   | 'schulte'
+  | 'critical_crossing'
   | 'minesweeper'
   | 'hanoi'
+  | 'tetris'
+  | 'monopoly'
 
 export type PluginArcadeGameKey = `plugin-${string}`
 export type ArcadeGameKey = BuiltinArcadeGameKey | PluginArcadeGameKey
@@ -23,18 +31,31 @@ export interface GameCatalogItem {
 
 export interface ArcadeLobbyRoom {
   roomCode: string
+  roomName?: string
   gameKey: ArcadeGameKey
   gameName: string
   hostName: string
   hostAvatarUrl?: string | null
   playerCount: number
   maxPlayers: number
+  players?: ArcadeLobbyPlayer[]
   options: Record<string, unknown>
   allowsGuests?: boolean
   statsEligible?: boolean
   phase?: ArcadePhase
+  watchable?: boolean
+  spectatorCount?: number
   cleanupAvailable?: boolean
   allHumansOffline?: boolean
+}
+
+export interface ArcadeLobbyPlayer {
+  id: string
+  name: string
+  avatarUrl?: string | null
+  seat: number
+  connected: boolean
+  leftRoom?: boolean
 }
 
 export interface ArcadePlayer {
@@ -42,6 +63,7 @@ export interface ArcadePlayer {
   name: string
   avatarUrl?: string | null
   isBot?: boolean
+  botDifficulty?: string | null
   isGuest?: boolean
   seat: number
   connected: boolean
@@ -60,8 +82,29 @@ export interface ArcadeChatMessage {
   createdAt: string
 }
 
+export interface ArcadeSpectator {
+  id: string
+  name: string
+  avatarUrl?: string | null
+  isGuest?: boolean
+  targetPlayerId: string
+  targetPlayerName: string
+}
+
+export interface ArcadeViewer {
+  mode: 'player' | 'spectator'
+  id: string
+  accountId?: string
+  name: string
+  avatarUrl?: string | null
+  isGuest?: boolean
+  targetPlayerId: string
+}
+
+export type ArcadeGameRequestKind = 'undo' | 'draw' | 'score' | 'end_table'
+
 export interface ArcadeGameRequest {
-  kind: 'undo' | 'draw' | 'end_table'
+  kind: ArcadeGameRequestKind
   requesterId: string
   requesterName: string
   isMine: boolean
@@ -72,9 +115,20 @@ export interface ArcadeGameRequest {
   requiredApprovalCount?: number
 }
 
+export interface ArcadeAiDifficulty {
+  key: string
+  label: string
+}
+
+export interface ArcadeAiConfig {
+  difficulties: ArcadeAiDifficulty[]
+  defaultDifficulty: string
+}
+
 export interface ArcadeSnapshot {
   revision: number
   roomCode: string
+  roomName?: string
   gameKey: ArcadeGameKey
   gameName: string
   phase: ArcadePhase
@@ -83,22 +137,27 @@ export interface ArcadeSnapshot {
   options: Record<string, unknown>
   hostId: string
   self: { id: string; accountId?: string; name: string; seat: number; avatarUrl?: string | null; isGuest?: boolean }
+  viewer?: ArcadeViewer
   players: ArcadePlayer[]
+  spectators?: ArcadeSpectator[]
   requiredPlayers: number
   minimumPlayers?: number
   roundNumber: number
   winner: string | null
   winnerPlayerIds: string[]
   winReason: string | null
+  ai?: ArcadeAiConfig | null
   actions: {
     canStart: boolean
     canRestart: boolean
     canAct: boolean
+    canAddAiPlayer?: boolean
     canKickPlayers: boolean
     canDissolve: boolean
     canEditRules: boolean
     canRequestUndo: boolean
     canRequestDraw: boolean
+    canRequestScore?: boolean
     canRequestEndTable?: boolean
     canResolveRequest: boolean
   }
@@ -111,15 +170,19 @@ export interface ArcadeSnapshot {
   game: Record<string, unknown>
 }
 
-export type AvalonArcadeSnapshot = Omit<ArcadeSnapshot, 'gameKey' | 'game'> & {
-  gameKey: 'avalon'
-  game: import('./avalon').RoomSnapshot
+export interface ArcadeRealtimeFrame extends Record<string, unknown> {
+  roomCode: string
+  revision: number
+  tick: number
 }
 
-export function isAvalonArcadeSnapshot(
-  snapshot: ArcadeSnapshot,
-): snapshot is ArcadeSnapshot & AvalonArcadeSnapshot {
-  return snapshot.gameKey === 'avalon'
+export interface ArcadeSpectatorFrame {
+  roomCode: string
+  gameKey: ArcadeGameKey
+  roundNumber: number
+  targetPlayerId: string
+  sequence: number
+  state: Record<string, unknown>
 }
 
 export type ArcadePhase =
@@ -143,3 +206,6 @@ export type ArcadePhase =
   | 'exile_council_ballot'
   | 'exile_council_assassination_decision'
   | 'exile_council_assassination_target'
+  | 'night'
+  | 'discussion'
+  | 'voting'

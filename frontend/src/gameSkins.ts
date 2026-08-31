@@ -1,4 +1,5 @@
 import type { ArcadeGameKey } from './types/arcade'
+import { gameRegistration } from './game-platform/registry'
 
 export type GameSkinId =
   | 'classic-wood'
@@ -20,14 +21,6 @@ interface GameSkin {
 }
 
 export const GAME_SKIN_STORAGE_KEY = 'game-hall:game-skin'
-
-const BOARD_GAME_KEYS = new Set<ArcadeGameKey>([
-  'gomoku',
-  'xiangqi',
-  'go',
-  'junqi',
-])
-const CARD_GAME_KEYS = new Set<ArcadeGameKey>(['poker', 'doudizhu'])
 
 export const GAME_SKINS: GameSkin[] = [
   {
@@ -172,13 +165,9 @@ function isGameSkinId(value: string | null): value is GameSkinId {
 }
 
 export function gameSkinKind(gameKey: ArcadeGameKey): GameSkinKind | null {
-  if (BOARD_GAME_KEYS.has(gameKey)) return 'board'
-  if (CARD_GAME_KEYS.has(gameKey)) return 'cards'
+  const skinKind = gameRegistration(gameKey)?.presentation.skinKind
+  if (skinKind) return skinKind
   return null
-}
-
-export function supportsGameSkin(gameKey: ArcadeGameKey): boolean {
-  return gameSkinKind(gameKey) !== null
 }
 
 export function storedGameSkin(): GameSkinId {

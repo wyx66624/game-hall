@@ -3,12 +3,14 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { MessageCircle, Send, X } from '@lucide/vue'
 import type { ArcadeChatMessage } from '../types/arcade'
 import AvatarImage from './AvatarImage.vue'
+import UiIconButton from './ui/UiIconButton.vue'
 
 const props = defineProps<{
   messages: ArcadeChatMessage[]
   maxLength: number
   selfId: string
   busy: boolean
+  readOnly?: boolean
   send: (content: string) => Promise<boolean>
 }>()
 
@@ -78,6 +80,7 @@ defineExpose({ openChat })
     v-if="!open"
     type="button"
     class="arcade-chat-dock"
+    data-ui-interaction="choice"
     aria-label="打开房间聊天"
     @click="openChat"
   >
@@ -89,7 +92,7 @@ defineExpose({ openChat })
   <section v-else class="arcade-chat-panel" aria-label="房间聊天">
     <header>
       <div><MessageCircle :size="18" /><strong>房间聊天</strong></div>
-      <button type="button" aria-label="关闭聊天" @click="closeChat"><X :size="19" /></button>
+      <UiIconButton compact aria-label="关闭聊天" @click="closeChat"><X :size="19" /></UiIconButton>
     </header>
     <div ref="chatList" class="arcade-chat-list" aria-live="polite">
       <div v-if="!messages.length" class="arcade-chat-empty">发一条消息开始聊天</div>
@@ -109,14 +112,15 @@ defineExpose({ openChat })
         </div>
       </article>
     </div>
-    <form @submit.prevent="submit">
+    <p v-if="readOnly" class="arcade-chat-readonly">观战模式可以查看聊天，但不能发送消息</p>
+    <form v-else @submit.prevent="submit">
       <input
         v-model="draft"
         :maxlength="maxLength"
         placeholder="输入消息…"
         aria-label="聊天消息"
       />
-      <button type="submit" aria-label="发送消息" :disabled="!draft.trim() || busy">
+      <button type="submit" data-ui-interaction="choice" aria-label="发送消息" :disabled="!draft.trim() || busy">
         <Send :size="18" />
       </button>
     </form>
@@ -133,7 +137,7 @@ defineExpose({ openChat })
   align-items: center;
   gap: 7px;
   min-height: 46px;
-  border: 1px solid color-mix(in srgb, var(--gold) 34%, var(--line));
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--line));
   border-radius: 999px;
   padding: 0 15px;
   color: var(--text);
@@ -149,7 +153,7 @@ defineExpose({ openChat })
   place-items: center;
   border-radius: 999px;
   color: var(--accent-contrast);
-  background: var(--gold);
+  background: var(--accent);
   font-size: 9px;
 }
 
@@ -185,18 +189,12 @@ defineExpose({ openChat })
   gap: 8px;
 }
 
-.arcade-chat-panel button {
-  display: grid;
-  place-items: center;
-  border: 0;
-  color: inherit;
-  background: transparent;
-}
-
 .arcade-chat-list {
   overflow-y: auto;
   padding: 14px;
 }
+
+.arcade-chat-readonly { margin: 0; border-top: 1px solid var(--line); padding: 12px 14px; color: var(--muted); font-size: 11px; text-align: center; }
 
 .arcade-chat-list article {
   display: flex;
@@ -246,8 +244,8 @@ defineExpose({ openChat })
 }
 
 .arcade-chat-list article.mine p {
-  border-color: color-mix(in srgb, var(--gold) 30%, var(--line));
-  background: color-mix(in srgb, var(--gold) 10%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
 .arcade-chat-empty {
@@ -275,9 +273,12 @@ defineExpose({ openChat })
 }
 
 .arcade-chat-panel form button {
+  display: grid;
+  place-items: center;
+  border: 0;
   border-radius: 11px;
   color: var(--accent-contrast);
-  background: var(--gold);
+  background: var(--accent);
 }
 
 .arcade-chat-panel form button:disabled {

@@ -1,8 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { Crown, Flag, History, ListOrdered } from '@lucide/vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { Crown, Eye, Flag } from '@lucide/vue'
 import { useArcadeStore } from '../../stores/arcade'
 import type { ArcadeSnapshot } from '../../types/arcade'
+import UiButton from '../../components/ui/UiButton.vue'
+import AvatarImage from '../../components/AvatarImage.vue'
+import PlayingCard from '../shared/cards/PlayingCard.vue'
+import GameHistoryPanel from '../shared/history/GameHistoryPanel.vue'
 
 interface PlayingCard {
   id: string
@@ -12,20 +16,27 @@ interface PlayingCard {
 }
 
 interface HistoryEntry {
-  type: 'bid' | 'landlord' | 'play' | 'pass'
+  type: 'bid' | 'landlord' | 'play' | 'pass' | 'reveal'
   playerId?: string
   playerName?: string
   decision?: 'call' | 'rob' | 'pass'
+  mode?: 'call' | 'rob'
   cards?: PlayingCard[]
   pattern?: { kind: string; label: string }
 }
 
 const props = defineProps<{ snapshot: ArcadeSnapshot }>()
 const arcade = useArcadeStore()
+const INITIAL_HAND_SIZE = 17
+const DEAL_CARD_INTERVAL_MS = 180
 const selectedIds = ref<string[]>([])
+const dealtCardCount = ref(INITIAL_HAND_SIZE)
+const isDealing = ref(false)
+let dealTimer: ReturnType<typeof window.setInterval> | null = null
 const game = computed(() => props.snapshot.game as {
   phase: string
   variant: 'classic' | 'laizi' | 'no_shuffle'
+  dealNumber?: number
   currentPlayerId: string | null
   bids: HistoryEntry[]
   biddingMode: 'call' | 'rob'
@@ -33,7 +44,10 @@ const game = computed(() => props.snapshot.game as {
   landlordPlayerId: string | null
   bottomCards: PlayingCard[]
   hand: PlayingCard[]
+  dealOrder?: string[]
   cardCounts: Record<string, number>
+  revealedHands?: Record<string, PlayingCard[]>
+  revealedDealOrders?: Record<string, string[]>
   teams: Record<string, 'landlord' | 'farmer'>
   lastPlay: { cards: PlayingCard[]; pattern: { kind: string; label?: string } } | null
   lastPlayPlayerId: string | null
@@ -42,16 +56,23 @@ const game = computed(() => props.snapshot.game as {
   wildRank: number | null
   wildLabel: string | null
   history: HistoryEntry[]
-  remainingRanks: Record<string, number>
   scores: Record<string, number>
   settlement: { baseScore: number; multiplier: number; spring: string | null } | null
 })
 const isMyTurn = computed(
   () => game.value.currentPlayerId === props.snapshot.self.id,
 )
-const otherPlayers = computed(() =>
-  props.snapshot.players.filter((player) => player.id !== props.snapshot.self.id),
-)
+const otherPlayers = computed(() => {
+  const { players, self } = props.snapshot
+  const seatCount = players.length
+  return players
+    .filter((player) => player.id !== self.id)
+    .sort((left, right) => {
+      const leftDistance = (left.seat - self.seat + seatCount) % seatCount
+      const rightDistance = (right.seat - self.seat + seatCount) % seatCount
+      return leftDistance - rightDistance
+    })
+})
 const lastPlayerName = computed(
   () =>
     props.snapshot.players.find((player) => player.id === game.value.lastPlayPlayerId)
@@ -63,6 +84,12 @@ const candidateName = computed(
   )?.name ?? '',
 )
 const selfTeam = computed(() => game.value.teams[props.snapshot.self.id])
+const selfIsRevealed = computed(() => Boolean(game.value.revealedHands?.[props.snapshot.self.id]))
+const canRevealHand = computed(() => (
+  props.snapshot.viewer?.mode !== 'spectator'
+  && ['bidding', 'playing'].includes(props.snapshot.phase)
+  && !selfIsRevealed.value
+))
 const currentPlayer = computed(() =>
   props.snapshot.players.find((player) => player.id === game.value.currentPlayerId),
 )
@@ -70,6 +97,7 @@ const selectedCards = computed(() =>
   game.value.hand.filter((card) => selectedIds.value.includes(card.id)),
 )
 const normalizedHistory = computed(() => game.value.history)
+const historyEntries = computed(() => normalizedHistory.value.map((entry) => historyText(entry)))
 const canPass = computed(
   () => isMyTurn.value
     && game.value.lastPlay !== null
@@ -81,11 +109,23 @@ const latestPassName = computed(() => {
   if (entry?.type !== 'pass') return ''
   return entry.playerName ?? ''
 })
+const displayedHand = computed(() => cardsVisibleDuringDeal(
+  game.value.hand,
+  game.value.dealOrder,
+))
+const arrivingHandCardId = computed(() => arrivingCardId(
+  game.value.hand,
+  game.value.dealOrder,
+))
+const dealTargetCount = computed(() => (
+  Math.min(INITIAL_HAND_SIZE, game.value.hand.length)
+))
 const handGridStyle = computed(() => ({
-  '--hand-count': Math.max(game.value.hand.length, 1),
+  '--hand-count': Math.max(displayedHand.value.length, 1),
 }))
 const selectedPatternLabel = computed(() => describeSelectedCards(selectedCards.value))
 const selectionHint = computed(() => {
+  if (isDealing.value) return '正在发牌，请稍候'
   if (!selectedCards.value.length) {
     return isMyTurn.value ? '选择手牌后出牌' : '可提前选择手牌，等待你的回合'
   }
@@ -94,11 +134,6 @@ const selectionHint = computed(() => {
     : ''
   return `已选 ${selectedCards.value.length} 张${selectedPatternLabel.value ? '' : ' · 出牌时校验牌型'}${target}`
 })
-const rankOrder = [17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3]
-const rankLabels: Record<number, string> = {
-  17: '大王', 16: '小王', 15: '2', 14: 'A', 13: 'K', 12: 'Q', 11: 'J',
-}
-
 watch(
   () => props.snapshot.revision,
   () => {
@@ -107,6 +142,12 @@ watch(
     )
   },
 )
+watch(
+  () => `${props.snapshot.roundNumber}:${game.value.dealNumber ?? 1}`,
+  () => startDealAnimation(),
+  { immediate: true },
+)
+onBeforeUnmount(stopDealAnimation)
 
 function toggleCard(cardId: string) {
   selectedIds.value = selectedIds.value.includes(cardId)
@@ -122,7 +163,89 @@ function play() {
 }
 
 function bid(decision: 'call' | 'rob' | 'pass') {
+  if (isDealing.value) return
   void arcade.action('bid', { decision })
+}
+
+function revealHand() {
+  if (!canRevealHand.value) return
+  void arcade.action('reveal_hand')
+}
+
+function startDealAnimation() {
+  stopDealAnimation()
+  const targetCount = dealTargetCount.value
+  if (
+    props.snapshot.phase !== 'bidding'
+    || targetCount <= 1
+    || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  ) {
+    dealtCardCount.value = game.value.hand.length
+    isDealing.value = false
+    return
+  }
+
+  selectedIds.value = []
+  dealtCardCount.value = 1
+  isDealing.value = true
+  dealTimer = window.setInterval(() => {
+    dealtCardCount.value += 1
+    if (dealtCardCount.value >= targetCount) {
+      stopDealAnimation()
+      isDealing.value = false
+    }
+  }, DEAL_CARD_INTERVAL_MS)
+}
+
+function stopDealAnimation() {
+  if (dealTimer !== null) window.clearInterval(dealTimer)
+  dealTimer = null
+}
+
+function visibleCardCount(playerId: string): number {
+  const count = game.value.cardCounts[playerId] ?? 17
+  return isDealing.value ? Math.min(count, dealtCardCount.value) : count
+}
+
+function revealedCardsFor(playerId: string): PlayingCard[] {
+  const cards = game.value.revealedHands?.[playerId] ?? []
+  return cardsVisibleDuringDeal(cards, game.value.revealedDealOrders?.[playerId])
+}
+
+function arrivingRevealedCardId(playerId: string): string | null {
+  const cards = game.value.revealedHands?.[playerId] ?? []
+  return arrivingCardId(cards, game.value.revealedDealOrders?.[playerId])
+}
+
+function cardsVisibleDuringDeal(
+  cards: PlayingCard[],
+  dealOrder: string[] | undefined,
+): PlayingCard[] {
+  if (!isDealing.value) return cards
+  const visibleIds = new Set(
+    normalizedDealOrder(cards, dealOrder).slice(0, dealtCardCount.value),
+  )
+  return cards.filter((card) => visibleIds.has(card.id))
+}
+
+function arrivingCardId(
+  cards: PlayingCard[],
+  dealOrder: string[] | undefined,
+): string | null {
+  if (!isDealing.value) return null
+  return normalizedDealOrder(cards, dealOrder)[dealtCardCount.value - 1] ?? null
+}
+
+function normalizedDealOrder(
+  cards: PlayingCard[],
+  dealOrder: string[] | undefined,
+): string[] {
+  const remainingIds = new Set(cards.map((card) => card.id))
+  const orderedIds = (dealOrder ?? []).filter((cardId) => remainingIds.delete(cardId))
+  for (const card of cards) {
+    if (remainingIds.delete(card.id)) orderedIds.push(card.id)
+  }
+  return orderedIds
 }
 
 function suitSymbol(suit: PlayingCard['suit']): string {
@@ -141,6 +264,10 @@ function isWild(card: PlayingCard): boolean {
 function teamLabel(team: 'landlord' | 'farmer' | undefined): string {
   if (!team) return '身份待定'
   return team === 'landlord' ? '地主' : '农民'
+}
+
+function aiDifficultyLabel(difficulty?: string | null): string {
+  return difficulty === 'douzero' ? 'DouZero' : difficulty || 'DouZero'
 }
 
 function describeSelectedCards(cards: PlayingCard[]): string {
@@ -166,15 +293,68 @@ function describeSelectedCards(cards: PlayingCard[]): string {
   if (cards.length >= 5 && quantities[0] === 1 && ranks.at(-1)! <= 14 && consecutive) return '顺子'
   if (cards.length >= 6 && cards.length % 2 === 0 && quantities.every((count) => count === 2) && ranks.at(-1)! <= 14 && consecutive) return '连对'
   if (cards.length >= 6 && cards.length % 3 === 0 && quantities.every((count) => count === 3) && ranks.at(-1)! <= 14 && consecutive) return '飞机'
+  if (cards.length >= 8 && cards.length % 4 === 0) {
+    const sequenceLength = cards.length / 4
+    for (const sequence of tripleSequences(counts, sequenceLength)) {
+      const remaining = remainingCounts(counts, sequence)
+      if (
+        [...remaining.values()].reduce((total, count) => total + count, 0) === sequenceLength
+        && [...remaining.keys()].every((rank) => !sequence.includes(rank))
+      ) return '飞机带单'
+    }
+  }
+  if (cards.length >= 10 && cards.length % 5 === 0) {
+    const sequenceLength = cards.length / 5
+    for (const sequence of tripleSequences(counts, sequenceLength)) {
+      const remaining = remainingCounts(counts, sequence)
+      if (
+        remaining.size === sequenceLength
+        && [...remaining.values()].every((count) => count === 2)
+      ) return '飞机带对'
+    }
+  }
   if (cards.length === 6 && quantities[0] === 4) return '四带二'
   if (cards.length === 8 && quantities[0] === 4 && quantities.slice(1).every((count) => count === 2)) return '四带两对'
   return ''
 }
 
+function tripleSequences(counts: ReadonlyMap<number, number>, length: number): number[][] {
+  if (length < 2) return []
+  const tripleRanks = [...counts.entries()]
+    .filter(([rank, count]) => rank <= 14 && count >= 3)
+    .map(([rank]) => rank)
+    .sort((left, right) => left - right)
+  const sequences: number[][] = []
+  for (let start = 0; start <= tripleRanks.length - length; start += 1) {
+    const sequence = tripleRanks.slice(start, start + length)
+    if (sequence.every((rank, index) => index === 0 || rank === sequence[index - 1]! + 1)) {
+      sequences.push(sequence)
+    }
+  }
+  return sequences
+}
+
+function remainingCounts(
+  counts: ReadonlyMap<number, number>,
+  sequence: number[],
+): Map<number, number> {
+  const remaining = new Map(counts)
+  for (const rank of sequence) {
+    const count = (remaining.get(rank) ?? 0) - 3
+    if (count > 0) remaining.set(rank, count)
+    else remaining.delete(rank)
+  }
+  return remaining
+}
+
 function historyText(entry: HistoryEntry): string {
   if (entry.type === 'landlord') return `${entry.playerName} 成为地主`
+  if (entry.type === 'reveal') return `${entry.playerName} 公开了手牌`
   if (entry.type === 'pass' || entry.decision === 'pass') {
-    return `${entry.playerName} ${entry.type === 'bid' ? '不叫／不抢' : '不出'}`
+    if (entry.type !== 'bid') return `${entry.playerName} 不出`
+    if (entry.mode === 'call') return `${entry.playerName} 不叫`
+    if (entry.mode === 'rob') return `${entry.playerName} 不抢`
+    return `${entry.playerName} 不叫／不抢`
   }
   if (entry.type === 'bid') {
     return `${entry.playerName} ${entry.decision === 'call' ? '叫地主' : '抢地主'}`
@@ -182,9 +362,6 @@ function historyText(entry: HistoryEntry): string {
   return `${entry.playerName} · ${entry.pattern?.label ?? '出牌'} · ${entry.cards?.map((card) => card.label).join(' ') ?? ''}`
 }
 
-function rankLabel(rank: number): string {
-  return rankLabels[rank] ?? String(rank)
-}
 </script>
 
 <template>
@@ -205,38 +382,64 @@ function rankLabel(rank: number): string {
           class="opponent"
           :class="[`opponent-${index + 1}`, { active: game.currentPlayerId === player.id }]"
         >
-          <span class="player-avatar">{{ player.name.slice(0, 1) }}</span>
+          <AvatarImage class="player-avatar" :src="player.avatarUrl" :name="player.name" />
           <div class="player-identity">
-            <strong>{{ player.name }}</strong>
+            <strong>
+              {{ player.name }}
+              <i v-if="player.isBot" class="ai-badge">AI · {{ aiDifficultyLabel(player.botDifficulty) }}</i>
+            </strong>
             <small :class="game.teams[player.id]">
               <Crown v-if="game.teams[player.id] === 'landlord'" :size="12" />
               {{ teamLabel(game.teams[player.id]) }}
             </small>
           </div>
-          <div class="opponent-card-stack" aria-hidden="true"><i /><i /><i /></div>
-          <b class="card-count">{{ game.cardCounts[player.id] ?? 17 }}<small>张</small></b>
+          <div v-if="!revealedCardsFor(player.id).length" class="opponent-card-stack" aria-hidden="true"><i /><i /><i /></div>
+          <b class="card-count">{{ visibleCardCount(player.id) }}<small>张</small></b>
           <em v-if="game.currentPlayerId === player.id">正在操作</em>
+          <div v-if="revealedCardsFor(player.id).length" class="revealed-hand" :aria-label="`${player.name}已明牌`">
+            <span><Eye :size="11" />明牌</span>
+            <div>
+              <PlayingCard
+                v-for="card in revealedCardsFor(player.id)"
+                :key="card.id"
+                :class="{ 'deal-card-arrive': card.id === arrivingRevealedCardId(player.id) }"
+                :rank="card.label"
+                :suit="suitSymbol(card.suit)"
+                :red="isRed(card)"
+                :wild="isWild(card)"
+                size="bottom"
+              />
+            </div>
+          </div>
         </article>
       </div>
 
       <div v-if="game.bottomCards.length" class="bottom-cards">
         <span>底牌</span>
-        <b
+        <PlayingCard
           v-for="card in game.bottomCards"
           :key="card.id"
-          :class="{ red: isRed(card), wild: isWild(card) }"
-        >{{ card.label }}{{ suitSymbol(card.suit) }}</b>
+          :rank="card.label"
+          :suit="suitSymbol(card.suit)"
+          :red="isRed(card)"
+          :wild="isWild(card)"
+          size="bottom"
+        />
       </div>
 
       <div class="table-center">
         <template v-if="game.lastPlay">
           <small>{{ lastPlayerName }} · {{ game.lastPlay.pattern.label ?? '出牌' }}</small>
           <div class="played-cards">
-            <span
+            <PlayingCard
               v-for="card in game.lastPlay.cards"
               :key="card.id"
-              :class="{ red: isRed(card), wild: isWild(card) }"
-            ><b>{{ card.label }}</b><i>{{ suitSymbol(card.suit) }}</i></span>
+              :rank="card.label"
+              :suit="suitSymbol(card.suit)"
+              :red="isRed(card)"
+              :wild="isWild(card)"
+              size="compact"
+            />
           </div>
         </template>
         <p v-else>
@@ -246,12 +449,12 @@ function rankLabel(rank: number): string {
       </div>
 
       <article class="self-seat" :class="{ active: isMyTurn }">
-        <span class="player-avatar">{{ snapshot.self.name.slice(0, 1) }}</span>
+        <AvatarImage class="player-avatar" :src="snapshot.self.avatarUrl" :name="snapshot.self.name" />
         <div>
           <strong>{{ snapshot.self.name }}</strong>
           <small :class="selfTeam">
             <Crown v-if="selfTeam === 'landlord'" :size="12" />
-            {{ teamLabel(selfTeam) }} · {{ game.hand.length }} 张
+            {{ teamLabel(selfTeam) }} · {{ displayedHand.length }} 张
           </small>
         </div>
         <em v-if="isMyTurn">轮到你</em>
@@ -264,58 +467,72 @@ function rankLabel(rank: number): string {
         </strong>
         <strong v-else>等待其他玩家{{ game.biddingMode === 'call' ? '叫地主' : '抢地主' }}</strong>
         <div v-if="isMyTurn">
-          <button type="button" :disabled="arcade.busy" @click="bid('pass')">{{ game.biddingMode === 'call' ? '不叫' : '不抢' }}</button>
-          <button type="button" class="primary" :disabled="arcade.busy" @click="bid(game.biddingMode)">
+          <button type="button" data-ui-interaction="lift" :disabled="arcade.busy || isDealing" @click="bid('pass')">{{ game.biddingMode === 'call' ? '不叫' : '不抢' }}</button>
+          <button type="button" class="primary" data-ui-interaction="lift" :disabled="arcade.busy || isDealing" @click="bid(game.biddingMode)">
             {{ game.biddingMode === 'call' ? '叫地主' : '抢地主 ×2' }}
           </button>
         </div>
         <p v-if="game.bids.length">{{ game.bids.map((entry) => historyText(entry)).join(' · ') }}</p>
-        <button type="button" class="arcade-danger-button" :disabled="arcade.busy" @click="arcade.action('resign')">
+        <UiButton variant="danger" compact :disabled="arcade.busy" @click="arcade.action('resign')">
           <Flag :size="16" />退出本局
-        </button>
+        </UiButton>
       </div>
     </section>
 
-    <section v-if="snapshot.phase !== 'bidding'" class="hand-zone" :class="{ active: isMyTurn }">
+    <section
+      v-if="game.hand.length || snapshot.phase === 'playing'"
+      class="hand-zone"
+      :class="{ active: snapshot.phase === 'playing' && isMyTurn }"
+    >
       <header class="self-hand-header">
         <div>
           <small>我的手牌</small>
-          <strong>{{ teamLabel(selfTeam) }} · {{ game.hand.length }} 张</strong>
+          <strong>{{ snapshot.phase === 'bidding' ? '地主竞选' : teamLabel(selfTeam) }} · {{ displayedHand.length }} 张</strong>
         </div>
-        <span :class="{ active: isMyTurn }">{{ isMyTurn ? '轮到你出牌' : `等待${currentPlayer?.name ?? '对手'}` }}</span>
+        <div class="self-hand-status">
+          <span v-if="isDealing">正在发牌 {{ dealtCardCount }} / {{ dealTargetCount }}</span>
+          <span v-else-if="snapshot.phase === 'bidding'" :class="{ active: isMyTurn }">
+            {{ isMyTurn ? (game.biddingMode === 'call' ? '请看牌后决定是否叫地主' : '请看牌后决定是否抢地主') : `等待${currentPlayer?.name ?? '其他玩家'}${game.biddingMode === 'call' ? '叫地主' : '抢地主'}` }}
+          </span>
+          <span v-else :class="{ active: isMyTurn }">{{ isMyTurn ? '轮到你出牌' : `等待${currentPlayer?.name ?? '对手'}` }}</span>
+          <button v-if="canRevealHand" type="button" class="reveal-hand-button" data-ui-interaction="choice" :disabled="arcade.busy" @click="revealHand">
+            <Eye :size="15" />明牌
+          </button>
+          <span v-else-if="selfIsRevealed" class="revealed-status"><Eye :size="14" />已明牌</span>
+        </div>
       </header>
 
-      <div id="doudizhu-selection-hint" class="selection-feedback" :class="{ ready: selectedIds.length }" role="status" aria-live="polite">
+      <div v-if="snapshot.phase === 'playing'" id="doudizhu-selection-hint" class="selection-feedback" :class="{ ready: selectedIds.length }" role="status" aria-live="polite">
         <b v-if="selectedPatternLabel">{{ selectedPatternLabel }}</b>
         <span>{{ selectionHint }}</span>
       </div>
 
       <div class="hand" :style="handGridStyle" aria-label="我的手牌">
-        <button
-          v-for="(card, index) in game.hand"
+        <PlayingCard
+          v-for="(card, index) in displayedHand"
           :key="card.id"
-          type="button"
-          class="playing-card"
-          :class="{ selected: selectedIds.includes(card.id), red: isRed(card), wild: isWild(card), joker: !card.suit }"
+          :class="{ 'deal-card-arrive': card.id === arrivingHandCardId }"
           :style="{ '--card-index': index }"
-          :disabled="snapshot.phase !== 'playing' || arcade.busy"
-          :aria-pressed="selectedIds.includes(card.id)"
+          :rank="card.label"
+          :suit="suitSymbol(card.suit)"
+          :red="isRed(card)"
+          :wild="isWild(card)"
+          :joker="!card.suit"
+          :selected="selectedIds.includes(card.id)"
+          interactive
+          size="hand"
+          :disabled="snapshot.phase !== 'playing' || arcade.busy || isDealing"
           :aria-label="`${card.label}${suitSymbol(card.suit)}${isWild(card) ? '，癞子' : ''}`"
-          @click="toggleCard(card.id)"
-        >
-          <b>{{ card.label }}</b>
-          <span>{{ suitSymbol(card.suit) }}</span>
-          <i aria-hidden="true">{{ suitSymbol(card.suit) || card.label.slice(0, 1) }}</i>
-          <em v-if="isWild(card)">癞</em>
-        </button>
+          @select="toggleCard(card.id)"
+        />
       </div>
 
       <div v-if="snapshot.phase === 'playing'" class="play-actions" aria-describedby="doudizhu-selection-hint">
-        <button type="button" :disabled="!canPass || arcade.busy" @click="arcade.action('pass')">不出</button>
-        <button type="button" class="primary" :disabled="!isMyTurn || !selectedIds.length || arcade.busy" @click="play">
+        <button type="button" data-ui-interaction="lift" :disabled="!canPass || arcade.busy || isDealing" @click="arcade.action('pass')">不出</button>
+        <button type="button" class="primary" data-ui-interaction="lift" :disabled="!isMyTurn || !selectedIds.length || arcade.busy || isDealing" @click="play">
           出牌 <small v-if="selectedIds.length">{{ selectedIds.length }}</small>
         </button>
-        <button type="button" class="arcade-danger-button" :disabled="arcade.busy" @click="arcade.action('resign')"><Flag :size="17" />认输</button>
+        <UiButton variant="danger" compact :disabled="arcade.busy" @click="arcade.action('resign')"><Flag :size="17" />认输</UiButton>
       </div>
     </section>
 
@@ -330,14 +547,7 @@ function rankLabel(rank: number): string {
     </section>
 
     <div class="landlord-tools">
-      <details class="history-panel">
-        <summary><History :size="16" />完整记录（{{ normalizedHistory.length }}）</summary>
-        <ol><li v-for="(entry, index) in normalizedHistory" :key="index">{{ historyText(entry) }}</li></ol>
-      </details>
-      <details class="counter-panel">
-        <summary><ListOrdered :size="16" />记牌器</summary>
-        <div><span v-for="rank in rankOrder" :key="rank"><b>{{ rankLabel(rank) }}</b>{{ game.remainingRanks[String(rank)] ?? 0 }}</span></div>
-      </details>
+      <GameHistoryPanel class="history-panel" title="完整记录" :entries="historyEntries" />
     </div>
   </section>
 </template>
@@ -374,7 +584,7 @@ function rankLabel(rank: number): string {
   font-weight: 800;
 }
 .multiplier-chip { color: var(--text); }
-.multiplier-chip b { margin-left: 5px; color: var(--gold); font-size: 15px; }
+.multiplier-chip b { margin-left: 5px; color: var(--accent); font-size: 15px; }
 .wild-chip { border-color: color-mix(in srgb, #d65bc8 38%, var(--line)); color: #eda8e5; }
 .landlord-felt {
   position: relative;
@@ -382,7 +592,7 @@ function rankLabel(rank: number): string {
   width: 100%;
   min-height: clamp(390px, 49vw, 475px);
   overflow: hidden;
-  border: 7px solid var(--game-felt-border, color-mix(in srgb, var(--gold) 34%, #4a2712));
+  border: 7px solid var(--game-felt-border, color-mix(in srgb, var(--accent) 34%, #4a2712));
   border-radius: clamp(34px, 8vw, 92px);
   background: var(--game-felt-surface, radial-gradient(circle at 50% 40%, #176348, #073c31));
   box-shadow:
@@ -394,7 +604,7 @@ function rankLabel(rank: number): string {
   position: absolute;
   z-index: -1;
   inset: 14px;
-  border: 1px solid color-mix(in srgb, var(--gold) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
   border-radius: inherit;
 }
 .opponent-row { position: absolute; inset: 0; pointer-events: none; }
@@ -419,8 +629,8 @@ function rankLabel(rank: number): string {
 .opponent-1 { left: clamp(16px, 4vw, 42px); }
 .opponent-2 { right: clamp(16px, 4vw, 42px); }
 .opponent.active {
-  border-color: color-mix(in srgb, var(--gold) 72%, white);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--gold) 12%, transparent), 0 0 28px color-mix(in srgb, var(--gold) 25%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 72%, white);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent), 0 0 28px color-mix(in srgb, var(--accent) 25%, transparent);
   transform: translateY(-3px);
 }
 .player-avatar {
@@ -429,19 +639,20 @@ function rankLabel(rank: number): string {
   aspect-ratio: 1;
   display: grid;
   place-items: center;
-  border: 1px solid color-mix(in srgb, var(--gold) 30%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
   border-radius: 50%;
-  color: var(--gold);
-  background: color-mix(in srgb, var(--gold) 15%, var(--surface-strong));
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 15%, var(--surface-strong));
   font-weight: 900;
 }
 .opponent.active .player-avatar,
 .self-seat.active .player-avatar { animation: active-seat-pulse 1.6s ease-in-out infinite; }
 @keyframes active-seat-pulse {
-  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--gold) 12%, transparent); }
+  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 12%, transparent); }
 }
 .player-identity { min-width: 0; display: grid; gap: 4px; }
 .player-identity strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-badge { margin-left: 4px; border-radius: 999px; padding: 2px 5px; color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent); font-size: 8px; font-style: normal; font-weight: 900; }
 .player-identity small,
 .self-seat small {
   width: max-content;
@@ -451,11 +662,11 @@ function rankLabel(rank: number): string {
   border-radius: 999px;
   padding: 2px 7px;
   color: var(--muted);
-  background: rgba(0,0,0,.16);
+  background: var(--surface-inset);
   font-size: 10px;
 }
 .player-identity small.landlord,
-.self-seat small.landlord { color: #ffe2a0; background: rgba(150, 93, 24, .28); }
+.self-seat small.landlord { color: color-mix(in srgb, var(--accent) 78%, var(--text)); background: color-mix(in srgb, var(--accent) 16%, var(--surface-inset)); }
 .opponent-card-stack { position: relative; width: 29px; height: 42px; }
 .opponent-card-stack i {
   position: absolute;
@@ -467,15 +678,34 @@ function rankLabel(rank: number): string {
 }
 .opponent-card-stack i:nth-child(1) { transform: translateX(-8px) rotate(-7deg); }
 .opponent-card-stack i:nth-child(3) { transform: translateX(8px) rotate(7deg); }
-.card-count { grid-column: 3; color: var(--gold); font-size: 18px; text-align: center; }
+.card-count { grid-column: 3; color: var(--accent); font-size: 18px; text-align: center; }
 .card-count small { display: block; color: var(--muted); font-size: 9px; }
 .opponent > em {
   grid-column: 2 / 4;
-  color: #8cf1cb;
+  color: var(--green);
   font-size: 11px;
   font-style: normal;
   font-weight: 800;
 }
+.revealed-hand {
+  grid-column: 1 / 4;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
+  padding-top: 5px;
+}
+.revealed-hand > span {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--accent);
+  font-size: 9px;
+  font-weight: 900;
+}
+.revealed-hand > div { min-width: 0; display: flex; justify-content: center; }
+.revealed-hand .playing-card { width: 25px; height: 32px; }
+.revealed-hand .playing-card + .playing-card { margin-left: -18px; }
 .bottom-cards {
   position: absolute;
   z-index: 3;
@@ -484,24 +714,13 @@ function rankLabel(rank: number): string {
   display: flex;
   align-items: center;
   gap: 5px;
-  border: 1px solid color-mix(in srgb, var(--gold) 24%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
   border-radius: 10px;
   padding: 5px 7px;
-  background: rgba(0, 0, 0, .2);
+  background: color-mix(in srgb, var(--surface-inset) 82%, transparent);
   transform: translateX(-50%);
 }
-.bottom-cards span { margin-right: 2px; color: var(--muted); font-size: 10px; }
-.bottom-cards b {
-  min-width: 30px;
-  min-height: 38px;
-  display: grid;
-  place-items: center;
-  border: 1px solid var(--game-card-border, #cbbda5);
-  border-radius: 5px;
-  color: #20231f;
-  background: var(--game-card-face, linear-gradient(145deg, #fffdf8, #eee2ce));
-  box-shadow: 0 3px 7px rgba(0,0,0,.28);
-}
+.bottom-cards > span:not(.playing-card) { margin-right: 2px; color: var(--muted); font-size: 10px; }
 .table-center {
   position: absolute;
   z-index: 2;
@@ -517,32 +736,15 @@ function rankLabel(rank: number): string {
   transform: translate(-50%, -50%);
 }
 .table-center > small { color: color-mix(in srgb, var(--text) 80%, var(--muted)); font-weight: 800; }
-.table-center > p { margin: 0; color: color-mix(in srgb, var(--gold) 74%, var(--text)); font-weight: 850; }
+.table-center > p { margin: 0; color: color-mix(in srgb, var(--accent) 74%, var(--text)); font-weight: 850; }
 .played-cards { max-width: 100%; display: flex; justify-content: center; margin-top: 9px; }
-.played-cards span {
-  position: relative;
-  min-width: 45px;
-  height: 66px;
-  margin-left: -8px;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  border: 1px solid var(--game-card-border, #c8baa3);
-  border-radius: 7px;
-  padding: 6px;
-  color: #20231f;
-  background: var(--game-card-face, linear-gradient(145deg, #fffef9, #eee4d2));
-  box-shadow: 0 5px 10px rgba(0,0,0,.4);
-}
-.played-cards span:first-child { margin-left: 0; }
-.played-cards span b { font-size: 16px; line-height: 1; }
-.played-cards span i { font-size: 17px; font-style: normal; }
+.played-cards .playing-card + .playing-card { margin-left: -8px; }
 .pass-bubble {
   margin-top: 9px;
   border-radius: 999px;
   padding: 4px 9px;
   color: var(--muted);
-  background: rgba(0,0,0,.18);
+  background: var(--surface-inset);
   font-size: 10px;
   font-style: normal;
 }
@@ -561,8 +763,8 @@ function rankLabel(rank: number): string {
   box-shadow: 0 8px 22px rgba(0,0,0,.25);
 }
 .self-seat > div { display: grid; gap: 4px; }
-.self-seat > em { margin-left: 5px; color: var(--gold); font-size: 11px; font-style: normal; font-weight: 900; }
-.self-seat.active { border-color: color-mix(in srgb, var(--gold) 68%, var(--line)); box-shadow: 0 0 26px color-mix(in srgb, var(--gold) 20%, transparent); }
+.self-seat > em { margin-left: 5px; color: var(--accent); font-size: 11px; font-style: normal; font-weight: 900; }
+.self-seat.active { border-color: color-mix(in srgb, var(--accent) 68%, var(--line)); box-shadow: 0 0 26px color-mix(in srgb, var(--accent) 20%, transparent); }
 .bid-panel {
   position: absolute;
   z-index: 5;
@@ -574,18 +776,18 @@ function rankLabel(rank: number): string {
   grid-template-columns: 1fr auto;
   align-items: center;
   gap: 8px 14px;
-  border: 1px solid color-mix(in srgb, var(--gold) 32%, var(--line));
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
   border-radius: 18px;
   padding: 12px 14px;
   background: color-mix(in srgb, var(--surface-strong) 92%, transparent);
   box-shadow: 0 14px 34px rgba(0,0,0,.35);
 }
-.bid-panel > small { color: var(--gold); font-weight: 800; }
+.bid-panel > small { color: var(--accent); font-weight: 800; }
 .bid-panel > strong { grid-column: 1 / 3; font-size: clamp(16px, 2.2vw, 22px); }
 .bid-panel > div { display: flex; gap: 8px; }
 .bid-panel > p { grid-column: 1 / 3; margin: 0; color: var(--muted); font-size: 10px; }
-.bid-panel button:not(.arcade-danger-button),
-.play-actions button:not(.arcade-danger-button) {
+.bid-panel button:not(.ui-button--danger),
+.play-actions button:not(.ui-button--danger) {
   min-height: 42px;
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -597,7 +799,7 @@ function rankLabel(rank: number): string {
 .bid-panel button.primary,
 .play-actions .primary {
   border-color: color-mix(in srgb, var(--green) 72%, white);
-  color: #06231c;
+  color: var(--accent-contrast);
   background: linear-gradient(135deg, color-mix(in srgb, var(--green) 82%, white), var(--green));
   box-shadow: 0 7px 18px color-mix(in srgb, var(--green) 22%, transparent);
 }
@@ -611,25 +813,42 @@ function rankLabel(rank: number): string {
   border-radius: 22px;
   padding: 13px 15px 15px;
   background: color-mix(in srgb, var(--surface) 72%, transparent);
-  box-shadow: 0 14px 34px rgba(0,0,0,.2);
+  box-shadow: var(--shadow-contact);
   transition: border-color .18s, box-shadow .18s;
 }
 .hand-zone.active {
-  border-color: color-mix(in srgb, var(--gold) 56%, var(--line));
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--gold) 8%, transparent), 0 16px 36px rgba(0,0,0,.25);
+  border-color: color-mix(in srgb, var(--accent) 56%, var(--line));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 8%, transparent), 0 16px 36px rgba(0,0,0,.25);
 }
 .self-hand-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.self-hand-header > div { display: grid; }
+.self-hand-header > div:first-child { display: grid; }
 .self-hand-header small { color: var(--muted); }
-.self-hand-header > span {
+.self-hand-status { display: flex; align-items: center; justify-content: flex-end; gap: 7px; }
+.self-hand-status > span {
   border-radius: 999px;
   padding: 6px 10px;
   color: var(--muted);
-  background: rgba(0,0,0,.13);
+  background: var(--surface-inset);
   font-size: 11px;
   font-weight: 800;
 }
-.self-hand-header > span.active { color: #06231c; background: var(--green); }
+.self-hand-status > span.active { color: var(--accent-contrast); background: var(--green); }
+.self-hand-status > span.revealed-status { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface-inset)); }
+.reveal-hand-button {
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line));
+  border-radius: 999px;
+  padding: 0 11px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+  font-size: 11px;
+  font-weight: 900;
+}
+.reveal-hand-button:disabled { opacity: .4; }
 .selection-feedback {
   min-height: 33px;
   display: flex;
@@ -639,12 +858,12 @@ function rankLabel(rank: number): string {
   border-radius: 10px;
   padding: 6px 10px;
   color: var(--muted);
-  background: rgba(0,0,0,.1);
+  background: var(--surface-inset);
   text-align: center;
   font-size: 11px;
 }
-.selection-feedback.ready { color: var(--text); background: color-mix(in srgb, var(--gold) 8%, transparent); }
-.selection-feedback b { border-radius: 999px; padding: 3px 7px; color: #37270b; background: var(--gold); }
+.selection-feedback.ready { color: var(--text); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.selection-feedback b { border-radius: 999px; padding: 3px 7px; color: var(--accent-contrast); background: var(--accent); }
 .hand {
   --hand-count: 1;
   width: 100%;
@@ -654,53 +873,16 @@ function rankLabel(rank: number): string {
   align-items: end;
   padding: 30px 34px 7px;
 }
-.playing-card {
-  --card-index: 0;
-  position: relative;
-  z-index: calc(var(--card-index) + 1);
-  width: clamp(49px, 6.4vw, 65px);
-  height: clamp(94px, 11vw, 121px);
-  min-width: 0;
-  justify-self: center;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  overflow: hidden;
-  border: 1px solid var(--game-card-border, #c8baa3);
-  border-radius: 9px;
-  padding: 8px 5px;
-  color: #1d211e;
-  background: var(--game-card-face, linear-gradient(145deg, #fff, #f3ead9));
-  box-shadow: 0 5px 12px rgba(0,0,0,.52), inset 0 0 0 1px rgba(255,255,255,.55);
-  transform-origin: bottom center;
-  transition: transform .15s ease, border-color .15s, box-shadow .15s, filter .15s;
+.hand .deal-card-arrive { animation: deal-card-arrive .16s cubic-bezier(.2, .82, .28, 1.18); }
+.revealed-hand .deal-card-arrive { animation: deal-revealed-card-arrive .16s ease-out; }
+@keyframes deal-card-arrive {
+  from { opacity: 0; transform: translate(34px, -42px) rotate(7deg) scale(.78); }
+  to { opacity: 1; transform: translate(0, 0) rotate(0) scale(1); }
 }
-.playing-card:not(:disabled) { cursor: pointer; }
-.playing-card:disabled { opacity: 1; }
-.playing-card:hover:not(:disabled) { transform: translateY(-7px); }
-.playing-card.selected {
-  z-index: 80;
-  overflow: visible;
-  border-color: #f1c65c;
-  box-shadow: 0 9px 18px rgba(0,0,0,.55), 0 0 0 3px rgba(241,198,92,.38), 0 0 22px rgba(241,198,92,.35);
-  transform: translateY(-22px) scale(1.035);
+@keyframes deal-revealed-card-arrive {
+  from { opacity: 0; transform: translateY(-12px) scale(.88); }
+  to { opacity: 1; transform: none; }
 }
-.playing-card b { font-size: clamp(17px, 2vw, 21px); line-height: 1; }
-.playing-card > span { font-size: clamp(18px, 2.2vw, 24px); line-height: 1; }
-.playing-card > i {
-  position: absolute;
-  right: 3px;
-  bottom: -5px;
-  color: currentColor;
-  font-size: clamp(28px, 4vw, 46px);
-  font-style: normal;
-  opacity: .13;
-}
-.playing-card > em { position: absolute; right: 4px; bottom: 4px; color: #a42691; font-style: normal; font-weight: 900; }
-.playing-card.joker b { font-size: clamp(13px, 1.7vw, 17px); writing-mode: vertical-rl; letter-spacing: .08em; }
-.playing-card.joker > i { font-size: 34px; }
-.red { color: #bd312e !important; }
-.wild { box-shadow: 0 0 0 2px #c854bd, 0 5px 13px rgba(0,0,0,.5) !important; }
 .play-actions { display: flex; justify-content: center; gap: 8px; padding-top: 3px; }
 .play-actions .primary { min-width: 124px; }
 .play-actions .primary small {
@@ -711,22 +893,18 @@ function rankLabel(rank: number): string {
   margin-left: 4px;
   border-radius: 999px;
   color: var(--green);
-  background: #06231c;
+  background: var(--surface-inset);
 }
-.settlement-card { width: min(100%, 620px); display: grid; gap: 10px; border: 1px solid color-mix(in srgb, var(--gold) 45%, var(--line)); border-radius: 16px; padding: 15px; background: var(--surface); }
+.settlement-card { width: min(100%, 620px); display: grid; gap: 10px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); border-radius: 16px; padding: 15px; background: var(--surface); }
 .settlement-card header,
 .settlement-card > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 9px 16px; }
-.settlement-card p { margin: 0; color: var(--gold); }
+.settlement-card p { margin: 0; color: var(--accent); }
 .settlement-card b { color: var(--red); }
 .settlement-card b.gain { color: var(--green); }
-.landlord-tools { width: 100%; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.landlord-tools details { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: rgba(0,0,0,.1); }
-.landlord-tools summary { display: flex; align-items: center; gap: 7px; cursor: pointer; color: var(--gold); font-weight: 800; }
-.history-panel ol { max-height: 260px; overflow: auto; margin: 10px 0 0; padding-left: 25px; color: var(--muted); }
-.history-panel li { margin: 5px 0; }
-.counter-panel > div { display: grid; grid-template-columns: repeat(5, 1fr); gap: 7px; margin-top: 10px; }
-.counter-panel span { display: grid; place-items: center; border-radius: 7px; padding: 5px; background: var(--surface); color: var(--muted); }
-.counter-panel b { color: var(--text); }
+.landlord-tools { width: 100%; display: grid; grid-template-columns: 1fr; gap: 10px; }
+.landlord-tools details { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--surface-inset); }
+.landlord-tools summary { display: flex; align-items: center; gap: 7px; cursor: pointer; color: var(--accent); font-weight: 800; }
+.history-panel { --game-history-max-height: 260px; }
 @media (max-width: 700px) {
   .landlord-table { gap: 11px; }
   .landlord-felt { min-height: 330px; border-width: 5px; border-radius: 34px; }
@@ -739,23 +917,28 @@ function rankLabel(rank: number): string {
   .opponent-card-stack i:nth-child(3) { transform: translateX(5px) rotate(6deg); }
   .card-count { font-size: 15px; }
   .player-identity strong { font-size: 12px; }
+  .revealed-hand { padding-top: 3px; }
+  .revealed-hand .playing-card { width: 21px; height: 28px; }
+  .revealed-hand .playing-card + .playing-card { margin-left: -15px; }
   .table-center { top: 53%; width: 80%; min-height: 100px; }
-  .played-cards span { min-width: 38px; height: 57px; margin-left: -12px; padding: 5px; }
+  .played-cards .playing-card { width: 38px; height: 57px; padding: 5px; }
+  .played-cards .playing-card + .playing-card { margin-left: -12px; }
   .bottom-cards { top: 7px; padding: 3px 5px; }
-  .bottom-cards b { min-width: 25px; min-height: 31px; font-size: 11px; }
+  .bottom-cards .playing-card { width: 25px; height: 31px; }
   .self-seat { bottom: 9px; left: 10px; max-width: calc(100% - 20px); padding: 6px 9px 6px 6px; }
   .self-seat > em { display: none; }
   .landlord-felt:has(.bid-panel) .self-seat { display: none; }
   .bid-panel { right: 9px; bottom: 9px; left: 9px; width: auto; min-height: 108px; grid-template-columns: 1fr auto; border-radius: 14px; padding: 10px; }
   .bid-panel > strong { font-size: 16px; }
   .bid-panel > p { max-height: 28px; overflow: auto; }
-  .bid-panel button:not(.arcade-danger-button) { min-height: 38px; padding: 0 12px; }
+  .bid-panel button:not(.ui-button--danger) { min-height: 38px; padding: 0 12px; }
   .hand-zone { border-radius: 16px; padding: 11px 8px 10px; }
   .self-hand-header { padding: 0 3px; }
+  .self-hand-status { flex-wrap: wrap; }
+  .self-hand-status > span { padding: 5px 8px; font-size: 10px; }
+  .reveal-hand-button { min-height: 30px; padding: 0 9px; }
   .selection-feedback { align-items: flex-start; flex-direction: column; gap: 2px; text-align: left; }
   .hand { min-height: 126px; padding: 29px 24px 6px; }
-  .playing-card { width: 50px; height: 102px; padding: 7px 4px; }
-  .playing-card.selected { transform: translateY(-19px) scale(1.025); }
   .play-actions {
     position: sticky;
     z-index: 45;
@@ -768,13 +951,13 @@ function rankLabel(rank: number): string {
     box-shadow: 0 8px 24px rgba(0,0,0,.38);
     backdrop-filter: blur(14px);
   }
-  .play-actions button:not(.arcade-danger-button) { min-height: 40px; padding: 0 15px; }
+  .play-actions button:not(.ui-button--danger) { min-height: 40px; padding: 0 15px; }
   .play-actions .primary { min-width: 112px; }
-  .landlord-tools { grid-template-columns: 1fr; }
-  .counter-panel > div { grid-template-columns: repeat(5, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .opponent.active .player-avatar,
   .self-seat.active .player-avatar { animation: none; }
+  .hand .deal-card-arrive,
+  .revealed-hand .deal-card-arrive { animation: none; }
 }
 </style>

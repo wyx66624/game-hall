@@ -1,109 +1,90 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Mapping
+
 from backend.app.games.base import GameEngine
-from backend.app.games.avalon.arcade import AvalonEngine
-from backend.app.games.doudizhu import DoudizhuEngine
-from backend.app.games.go import GoEngine
-from backend.app.games.gomoku import GomokuEngine
-from backend.app.games.hanoi import HanoiEngine
-from backend.app.games.junqi import JunqiEngine
-from backend.app.games.minesweeper import MinesweeperEngine
-from backend.app.games.poker import PokerEngine
-from backend.app.games.reaction import ReactionEngine
-from backend.app.games.schulte import SchulteEngine
-from backend.app.games.xiangqi import XiangqiEngine
-from backend.app.games.plugins import discover_game_plugins, plugin_catalog
+from backend.app.games.builtin import BUILTIN_GAME_REGISTRATIONS
+from backend.app.games.definition import GameRegistration
+from backend.app.games.plugins import validate_game_plugins
+
+
+@dataclass(frozen=True)
+class GameRegistry:
+    registrations: tuple[GameRegistration, ...]
+    _by_key: Mapping[str, GameRegistration] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        by_key = {
+            registration.key: registration
+            for registration in self.registrations
+        }
+        if len(by_key) != len(self.registrations):
+            raise ValueError("游戏注册表存在重复 key")
+        object.__setattr__(self, "_by_key", MappingProxyType(by_key))
+
+    def get(self, game_key: str | None) -> GameRegistration | None:
+        if game_key is None:
+            return None
+        return self._by_key.get(game_key)
+
+    @property
+    def catalog(self) -> tuple[dict[str, str], ...]:
+        published = (
+            registration
+            for registration in self.registrations
+            if registration.availability == "enabled"
+        )
+        return tuple(
+            registration.catalog_entry
+            for registration in sorted(
+                published,
+                key=lambda item: (
+                    item.source != "official",
+                    item.catalog.order,
+                ),
+            )
+        )
+
+    @property
+    def names(self) -> Mapping[str, str]:
+        return MappingProxyType(
+            {
+                registration.key: registration.catalog.name
+                for registration in self.registrations
+            }
+        )
+
+    @property
+    def scored_game_keys(self) -> frozenset[str]:
+        return frozenset(
+            registration.key
+            for registration in self.registrations
+            if registration.records.score_kind != "outcome"
+        )
+
+    def create_engines(self) -> dict[str, GameEngine]:
+        return {
+            registration.key: registration.create_engine()
+            for registration in self.registrations
+        }
+
+
+PLUGIN_GAME_REGISTRATIONS = tuple(
+    plugin.registration for plugin in validate_game_plugins()
+)
+GAME_REGISTRY = GameRegistry(
+    (*BUILTIN_GAME_REGISTRATIONS, *PLUGIN_GAME_REGISTRATIONS)
+)
+GAME_REGISTRATIONS = GAME_REGISTRY.registrations
+GAME_CATALOG = list(GAME_REGISTRY.catalog)
+GAME_NAMES = GAME_REGISTRY.names
+
+
+def game_registration(game_key: str | None) -> GameRegistration | None:
+    return GAME_REGISTRY.get(game_key)
 
 
 def build_engine_registry() -> dict[str, GameEngine]:
-    engines: list[GameEngine] = [
-        AvalonEngine(),
-        GomokuEngine(),
-        XiangqiEngine(),
-        GoEngine(),
-        PokerEngine(),
-        DoudizhuEngine(),
-        JunqiEngine(),
-        ReactionEngine(),
-        SchulteEngine(),
-        MinesweeperEngine(),
-        HanoiEngine(),
-    ]
-    registry = {engine.key: engine for engine in engines}
-    for plugin in discover_game_plugins():
-        if plugin.engine.key in registry:
-            raise ValueError(f"游戏标识重复：{plugin.engine.key}")
-        registry[plugin.engine.key] = plugin.engine
-    return registry
-
-
-BUILTIN_GAME_CATALOG = [
-    {
-        "key": "avalon",
-        "name": "阿瓦隆",
-        "players": "5–10 人",
-        "description": "身份推理与团队博弈",
-    },
-    {
-        "key": "gomoku",
-        "name": "五子棋",
-        "players": "2 人",
-        "description": "15 路棋盘，Swap2 与有禁手连珠",
-    },
-    {
-        "key": "xiangqi",
-        "name": "中国象棋",
-        "players": "2 人",
-        "description": "完整走子与重复局面限制",
-    },
-    {
-        "key": "go",
-        "name": "围棋",
-        "players": "2 人",
-        "description": "9/13/19 路中国规则，贴目可选",
-    },
-    {
-        "key": "poker",
-        "name": "德州扑克",
-        "players": "2–8 人",
-        "description": "大小盲、四轮下注与全押边池",
-    },
-    {
-        "key": "doudizhu",
-        "name": "斗地主",
-        "players": "3 人",
-        "description": "叫抢地主、三种玩法与倍数结算",
-    },
-    {
-        "key": "junqi",
-        "name": "军旗",
-        "players": "2 人",
-        "description": "暗军旗布阵与翻棋对战",
-    },
-    {
-        "key": "reaction",
-        "name": "反应挑战",
-        "players": "1 人",
-        "description": "三轮高精度反应测试",
-    },
-    {
-        "key": "schulte",
-        "name": "舒尔特方格",
-        "players": "1 人",
-        "description": "按顺序寻找 1–25，训练专注与视觉搜索",
-    },
-    {
-        "key": "minesweeper",
-        "name": "扫雷",
-        "players": "1 人",
-        "description": "三种经典难度，首次点击安全",
-    },
-    {
-        "key": "hanoi",
-        "name": "汉诺塔",
-        "players": "1 人",
-        "description": "3–8 层经典益智挑战，争取最少步数",
-    },
-]
-
-GAME_CATALOG = [*BUILTIN_GAME_CATALOG, *plugin_catalog()]
+    return GAME_REGISTRY.create_engines()

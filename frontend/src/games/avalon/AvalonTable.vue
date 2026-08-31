@@ -18,15 +18,17 @@ import {
 import MissionProgressTrack from '../../components/MissionProgressTrack.vue'
 import PressRevealCard from '../../components/PressRevealCard.vue'
 import AvatarImage from '../../components/AvatarImage.vue'
+import UiButton from '../../components/ui/UiButton.vue'
+import UiIconButton from '../../components/ui/UiIconButton.vue'
 import {
   roleArtwork,
   roleArtworkFraming,
   roleSkinName,
   type RoleSkinId,
-} from '../../gameRoleSkins'
+} from './roleSkins'
 import { useArcadeStore } from '../../stores/arcade'
 import type { MissionProgressItem } from '../../components/uiTypes'
-import type { PlayerView, RoomSnapshot } from '../../types/avalon'
+import type { PlayerView, RoomSnapshot } from './types'
 
 const props = withDefaults(defineProps<{
   snapshot: RoomSnapshot
@@ -43,7 +45,6 @@ const assassinTargetId = ref<string | null>(null)
 const daggerTargetId = ref<string | null>(null)
 const dissentingTargetId = ref<string | null>(null)
 const earlyAssassinTargetId = ref<string | null>(null)
-const exileCouncilOpenChoice = ref<boolean | null>(null)
 const exileCouncilTargetId = ref<string | null>(null)
 const councilAssassinateChoice = ref<boolean | null>(null)
 const councilAssassinationTargetId = ref<string | null>(null)
@@ -109,11 +110,6 @@ const assassinationCandidates = computed(() => {
     eligibleTargetIds.has(player.id),
   )
 })
-const dissentingPlayer = computed(() =>
-  props.snapshot.players.find(
-    (player) => player.role === 'dissenting_courtier',
-  ),
-)
 const daggerTarget = computed(() =>
   props.snapshot.players.find(
     (player) => player.id === props.snapshot.courtUndercurrent.daggerTargetId,
@@ -197,7 +193,6 @@ watch(
     daggerTargetId.value = null
     dissentingTargetId.value = null
     earlyAssassinTargetId.value = null
-    exileCouncilOpenChoice.value = null
     exileCouncilTargetId.value = null
     councilAssassinateChoice.value = null
     councilAssassinationTargetId.value = null
@@ -325,12 +320,9 @@ async function earlyAssassinate() {
 }
 
 async function submitExileCouncilBallot() {
-  if (
-    exileCouncilOpenChoice.value === null ||
-    !exileCouncilTargetId.value
-  ) return
+  if (!exileCouncilTargetId.value) return
   await room.action('exile_council_ballot', {
-    open_council: exileCouncilOpenChoice.value,
+    open_council: true,
     target_id: exileCouncilTargetId.value,
   })
 }
@@ -391,6 +383,7 @@ function selfRoleArtworkFraming() {
         v-if="snapshot.actions.canEarlyAssassinate"
         class="danger-tool"
         type="button"
+        data-ui-interaction="lift"
         @click="showEarlyAssassination = true"
       >
         <Swords :size="17" />
@@ -399,6 +392,7 @@ function selfRoleArtworkFraming() {
       <button
         v-if="snapshot.lady.history.length"
         type="button"
+        data-ui-interaction="choice"
         @click="showLadyHistory = true"
       >
         <Sparkles :size="17" />
@@ -519,15 +513,15 @@ function selfRoleArtworkFraming() {
         <p v-else class="muted-secret">你没有额外可见信息</p>
       </PressRevealCard>
 
-      <button
+      <UiButton
         v-if="snapshot.actions.canConfirmRole"
-        class="primary-button wide-button"
-        type="button"
+        variant="primary"
+        block
         :disabled="!roleSeen"
         @click="room.action('confirm_role')"
       >
         <Check :size="19" /> 我已记住身份
-      </button>
+      </UiButton>
       <div v-else class="waiting-card">
         <span class="pulse-dot" />
         已确认，等待其他玩家
@@ -577,6 +571,7 @@ function selfRoleArtworkFraming() {
             :key="player.id"
             type="button"
             class="player-tile"
+            data-ui-interaction="choice"
             :class="playerClasses(player)"
             @click="toggleTeamPlayer(player.id)"
           >
@@ -604,14 +599,14 @@ function selfRoleArtworkFraming() {
             <Check v-if="selectedTeamIds.includes(player.id)" :size="18" />
           </button>
         </div>
-        <button
-          class="primary-button wide-button"
-          type="button"
+        <UiButton
+          variant="primary"
+          block
           :disabled="selectedTeamIds.length !== snapshot.game.requiredTeamSize"
           @click="proposeTeam"
         >
           提交任务队伍 <ChevronRight :size="19" />
-        </button>
+        </UiButton>
       </template>
       <div v-else class="waiting-card tall">
         <span class="pulse-dot" />
@@ -648,6 +643,7 @@ function selfRoleArtworkFraming() {
         <button
           class="decision-button reject"
           type="button"
+          data-ui-interaction="lift"
           @click="room.action('vote_team', { approve: false })"
         >
           <X :size="25" />
@@ -657,6 +653,7 @@ function selfRoleArtworkFraming() {
         <button
           class="decision-button approve"
           type="button"
+          data-ui-interaction="lift"
           @click="room.action('vote_team', { approve: true })"
         >
           <Check :size="25" />
@@ -706,6 +703,7 @@ function selfRoleArtworkFraming() {
           <button
             class="mission-card success-card"
             type="button"
+            data-ui-interaction="lift"
             @click="room.action('vote_mission', { success: true })"
           >
             <Check :size="28" />
@@ -716,6 +714,7 @@ function selfRoleArtworkFraming() {
             v-if="snapshot.actions.canMissionFail"
             class="mission-card fail-card"
             type="button"
+            data-ui-interaction="lift"
             @click="room.action('vote_mission', { success: false })"
           >
             <X :size="28" />
@@ -778,14 +777,14 @@ function selfRoleArtworkFraming() {
         </div>
       </div>
 
-      <button
+      <UiButton
         v-if="snapshot.actions.canContinueRound"
-        class="primary-button wide-button"
-        type="button"
+        variant="primary"
+        block
         @click="room.action('continue_round')"
       >
         继续结算 <ArrowRight :size="19" />
-      </button>
+      </UiButton>
       <div v-else class="waiting-card">
         <span class="pulse-dot" />
         等待房主继续
@@ -799,11 +798,11 @@ function selfRoleArtworkFraming() {
       <div class="assassination-hero court-hero">
         <span><Crown :size="29" /></span>
         <p>邪恶已经取得两次任务失败</p>
-        <h2>祓影议庭提案</h2>
-        <strong>所有人匿名同时决定是否启庭，并预先锁定祓影目标</strong>
+        <h2>祓影议庭强制开启</h2>
+        <strong>所有人秘密锁定祓影目标，选票提交后不能修改</strong>
       </div>
 
-      <button class="surface final-council-chat" type="button" @click="openSharedChat">
+      <button class="surface final-council-chat" type="button" data-ui-interaction="lift" @click="openSharedChat">
         <MessageCircle :size="21" />
         <div>
           <strong>打开议庭讨论</strong>
@@ -816,40 +815,13 @@ function selfRoleArtworkFraming() {
         <div class="surface court-secret-note">
           <Eye :size="19" />
           <div>
-            <strong>两项选择将同时锁定</strong>
+            <strong>议庭已经开启，只需提交祓影票</strong>
             <small>只有忠臣、梅林、派西维尔和心怀异念之臣的票有效；系统不会提示你的票是否有效</small>
           </div>
         </div>
 
         <div class="selection-counter">
-          <span>第一项 · 启庭表决</span>
-          <strong>{{ exileCouncilOpenChoice === null ? '未选择' : '已选择' }}</strong>
-        </div>
-        <div class="vote-actions">
-          <button
-            class="decision-button reject"
-            :class="{ selected: exileCouncilOpenChoice === false }"
-            type="button"
-            @click="exileCouncilOpenChoice = false"
-          >
-            <X :size="25" />
-            <strong>反对开启</strong>
-            <span>议庭不开启则继续任务</span>
-          </button>
-          <button
-            class="decision-button approve"
-            :class="{ selected: exileCouncilOpenChoice === true }"
-            type="button"
-            @click="exileCouncilOpenChoice = true"
-          >
-            <Check :size="25" />
-            <strong>赞成开启</strong>
-            <span>平票同样开启议庭</span>
-          </button>
-        </div>
-
-        <div class="selection-counter">
-          <span>第二项 · 提交祓影票</span>
+          <span>提交祓影票</span>
           <strong>{{ exileCouncilTargetId ? '目标锁定' : '未选择' }}</strong>
         </div>
         <div class="player-grid">
@@ -860,6 +832,7 @@ function selfRoleArtworkFraming() {
             :key="player.id"
             type="button"
             class="player-tile"
+            data-ui-interaction="choice"
             :class="{ selected: exileCouncilTargetId === player.id }"
             @click="exileCouncilTargetId = player.id"
           >
@@ -873,19 +846,19 @@ function selfRoleArtworkFraming() {
             <X v-if="exileCouncilTargetId === player.id" :size="18" />
           </button>
         </div>
-        <button
-          class="primary-button wide-button"
-          type="button"
-          :disabled="exileCouncilOpenChoice === null || !exileCouncilTargetId"
+        <UiButton
+          variant="primary"
+          block
+          :disabled="!exileCouncilTargetId"
           @click="submitExileCouncilBallot"
         >
-          匿名提交两项选择 <ChevronRight :size="19" />
-        </button>
+          匿名提交祓影票 <ChevronRight :size="19" />
+        </UiButton>
       </template>
       <div v-else class="waiting-card tall">
         <span class="pulse-dot" />
         <strong>你的匿名选票已经锁定</strong>
-        <small>等待全部玩家完成两项选择</small>
+        <small>等待全部玩家完成祓影选择</small>
       </div>
       <p class="center-note">
         已提交 {{ snapshot.shadowMerlin.ballotsSubmitted }} / {{ snapshot.players.length }}
@@ -898,12 +871,12 @@ function selfRoleArtworkFraming() {
     >
       <div class="assassination-hero court-hero">
         <span><Swords :size="29" /></span>
-        <p>有效赞成票大于等于有效反对票</p>
+        <p>累计第二次任务失败，议庭已经强制开启</p>
         <h2>祓影议庭正式开启</h2>
         <strong>刺客重新获得一次刺杀梅林的机会</strong>
       </div>
 
-      <button class="surface final-council-chat" type="button" @click="openSharedChat">
+      <button class="surface final-council-chat" type="button" data-ui-interaction="lift" @click="openSharedChat">
         <MessageCircle :size="21" />
         <div>
           <strong>打开议庭讨论</strong>
@@ -929,6 +902,7 @@ function selfRoleArtworkFraming() {
             class="decision-button reject"
             :class="{ selected: councilAssassinateChoice === false }"
             type="button"
+            data-ui-interaction="choice"
             @click="councilAssassinateChoice = false"
           >
             <Shield :size="25" />
@@ -940,6 +914,7 @@ function selfRoleArtworkFraming() {
             class="decision-button approve"
             :class="{ selected: councilAssassinateChoice === true }"
             type="button"
+            data-ui-interaction="choice"
             @click="councilAssassinateChoice = true"
           >
             <Swords :size="25" />
@@ -947,14 +922,14 @@ function selfRoleArtworkFraming() {
             <span>出刃，使祓影票作废并寻找梅林</span>
           </button>
         </div>
-        <button
-          class="danger-button wide-button"
-          type="button"
+        <UiButton
+          variant="danger"
+          block
           :disabled="councilAssassinateChoice === null"
           @click="submitCouncilAssassinationDecision"
         >
           锁定选择
-        </button>
+        </UiButton>
       </template>
       <div v-else class="waiting-card tall">
         <span class="pulse-dot danger-dot" />
@@ -998,6 +973,7 @@ function selfRoleArtworkFraming() {
             :key="player.id"
             type="button"
             class="player-tile"
+            data-ui-interaction="choice"
             :class="{ selected: councilAssassinationTargetId === player.id }"
             @click="councilAssassinationTargetId = player.id"
           >
@@ -1011,14 +987,14 @@ function selfRoleArtworkFraming() {
             <Swords v-if="councilAssassinationTargetId === player.id" :size="18" />
           </button>
         </div>
-        <button
-          class="danger-button wide-button"
-          type="button"
+        <UiButton
+          variant="danger"
+          block
           :disabled="!councilAssassinationTargetId"
           @click="submitCouncilAssassinationTarget"
         >
           确认目标 {{ playerLabel(councilAssassinationTargetId) }}
-        </button>
+        </UiButton>
       </template>
       <div v-else class="waiting-card tall">
         <span class="pulse-dot danger-dot" />
@@ -1051,6 +1027,7 @@ function selfRoleArtworkFraming() {
             :key="player.id"
             type="button"
             class="player-tile"
+            data-ui-interaction="choice"
             :class="{ selected: ladyTargetId === player.id }"
             @click="ladyTargetId = player.id"
           >
@@ -1064,14 +1041,14 @@ function selfRoleArtworkFraming() {
             <Sparkles v-if="ladyTargetId === player.id" :size="18" />
           </button>
         </div>
-        <button
-          class="primary-button wide-button"
-          type="button"
+        <UiButton
+          variant="primary"
+          block
           :disabled="!ladyTargetId"
           @click="inspectWithLady"
         >
           秘密查验 <ChevronRight :size="19" />
-        </button>
+        </UiButton>
       </template>
       <div v-else class="waiting-card tall">
         <span class="pulse-dot" />
@@ -1104,14 +1081,14 @@ function selfRoleArtworkFraming() {
           @seen="ladySeen = true"
         />
         <p class="center-note">你可以向大家说出真相，也可以撒谎。</p>
-        <button
-          class="primary-button wide-button"
-          type="button"
+        <UiButton
+          variant="primary"
+          block
           :disabled="!ladySeen"
           @click="room.action('lady_acknowledge')"
         >
           我已记住结果 <Check :size="19" />
-        </button>
+        </UiButton>
       </template>
       <div v-else class="waiting-card tall">
         <span class="pulse-dot" />
@@ -1171,6 +1148,7 @@ function selfRoleArtworkFraming() {
             :key="player.id"
             type="button"
             class="player-tile"
+            data-ui-interaction="choice"
             :class="{ selected: assassinTargetId === player.id }"
             @click="assassinTargetId = player.id"
           >
@@ -1184,14 +1162,14 @@ function selfRoleArtworkFraming() {
             <Swords v-if="assassinTargetId === player.id" :size="18" />
           </button>
         </div>
-        <button
-          class="danger-button wide-button"
-          type="button"
+        <UiButton
+          variant="danger"
+          block
           :disabled="!assassinTargetId"
           @click="assassinate"
         >
           确认刺杀 {{ playerLabel(assassinTargetId) }}
-        </button>
+        </UiButton>
       </template>
       <div v-else class="waiting-card tall">
         <span class="pulse-dot danger-dot" />
@@ -1228,6 +1206,7 @@ function selfRoleArtworkFraming() {
             :key="player.id"
             type="button"
             class="player-tile"
+            data-ui-interaction="choice"
             :class="{ selected: daggerTargetId === player.id }"
             @click="daggerTargetId = player.id"
           >
@@ -1241,14 +1220,14 @@ function selfRoleArtworkFraming() {
             <Swords v-if="daggerTargetId === player.id" :size="18" />
           </button>
         </div>
-        <button
-          class="danger-button wide-button"
-          type="button"
+        <UiButton
+          variant="danger"
+          block
           :disabled="!daggerTargetId"
           @click="grantDagger"
         >
           向 {{ playerLabel(daggerTargetId) }} 授刃
-        </button>
+        </UiButton>
       </template>
       <div v-else class="waiting-card tall">
         <span class="pulse-dot danger-dot" />
@@ -1268,7 +1247,7 @@ function selfRoleArtworkFraming() {
         </strong>
       </div>
 
-      <button class="surface final-council-chat" type="button" @click="openSharedChat">
+      <button class="surface final-council-chat" type="button" data-ui-interaction="lift" @click="openSharedChat">
         <MessageCircle :size="21" />
         <div>
           <strong>打开最后议事</strong>
@@ -1308,6 +1287,7 @@ function selfRoleArtworkFraming() {
             :key="player.id"
             type="button"
             class="player-tile"
+            data-ui-interaction="choice"
             :class="{ selected: dissentingTargetId === player.id }"
             @click="dissentingTargetId = player.id"
           >
@@ -1321,14 +1301,14 @@ function selfRoleArtworkFraming() {
             <Swords v-if="dissentingTargetId === player.id" :size="18" />
           </button>
         </div>
-        <button
-          class="danger-button wide-button"
-          type="button"
+        <UiButton
+          variant="danger"
+          block
           :disabled="!dissentingTargetId"
           @click="dissentingAssassinate"
         >
           确认刺杀 {{ playerLabel(dissentingTargetId) }}
-        </button>
+        </UiButton>
       </template>
       <div v-else class="waiting-card tall">
         <span class="pulse-dot danger-dot" />
@@ -1367,21 +1347,16 @@ function selfRoleArtworkFraming() {
           </div>
           <span class="assassination-status">
             {{
-              snapshot.shadowMerlin.councilOpened === false
-                ? '祓影议庭未开启'
-                : snapshot.shadowMerlin.assassinationChosen
-                  ? '刺客发动刺杀'
-                  : snapshot.shadowMerlin.exileSuccess
-                    ? '祓影成功'
-                    : '祓影失败'
+              snapshot.shadowMerlin.assassinationChosen
+                ? '刺客发动刺杀'
+                : snapshot.shadowMerlin.exileSuccess
+                  ? '祓影成功'
+                  : '祓影失败'
             }}
           </span>
         </header>
 
-        <p v-if="snapshot.shadowMerlin.councilOpened === false">
-          有效赞成票少于有效反对票，祓影议庭未开启，游戏继续。
-        </p>
-        <p v-else-if="snapshot.shadowMerlin.assassinationChosen">
+        <p v-if="snapshot.shadowMerlin.assassinationChosen">
           刺客发动刺杀，已锁定的祓影票随即作废；暗影梅林转为好人，刺客最终选择
           <strong>{{ playerLabel(snapshot.shadowMerlin.assassinationTargetId) }}</strong>。
         </p>
@@ -1393,13 +1368,6 @@ function selfRoleArtworkFraming() {
         </p>
 
         <div class="court-candidate-summary">
-          <small
-            v-for="vote in snapshot.shadowMerlin.openVotes"
-            :key="`open-${vote.playerId}`"
-          >
-            {{ playerLabel(vote.playerId) }}：{{ vote.openCouncil ? '赞成' : '反对' }}
-            · {{ vote.effective ? '有效票' : '零票' }}
-          </small>
           <small
             v-for="vote in snapshot.shadowMerlin.targetVotes"
             :key="`target-${vote.playerId}`"
@@ -1591,14 +1559,14 @@ function selfRoleArtworkFraming() {
         </div>
       </div>
 
-      <button
+      <UiButton
         v-if="snapshot.actions.canRestart"
-        class="primary-button wide-button"
-        type="button"
+        variant="primary"
+        block
         @click="room.restartGame"
       >
         <RotateCcw :size="18" /> 再来一局
-      </button>
+      </UiButton>
       <div v-else class="waiting-card">
         <span class="pulse-dot" />
         等待房主决定是否再来一局
@@ -1616,14 +1584,14 @@ function selfRoleArtworkFraming() {
         aria-modal="true"
         aria-label="提前刺杀"
       >
-        <button
-          class="modal-close"
-          type="button"
+        <UiIconButton
+          compact
+          class="dialog-close"
           aria-label="关闭提前刺杀"
           @click="showEarlyAssassination = false"
         >
           <X :size="20" />
-        </button>
+        </UiIconButton>
         <span class="modal-icon danger-modal-icon">
           <Swords :size="25" />
         </span>
@@ -1636,6 +1604,7 @@ function selfRoleArtworkFraming() {
             :key="player.id"
             type="button"
             class="player-tile"
+            data-ui-interaction="choice"
             :class="{ selected: earlyAssassinTargetId === player.id }"
             @click="earlyAssassinTargetId = player.id"
           >
@@ -1650,14 +1619,14 @@ function selfRoleArtworkFraming() {
           </button>
         </div>
 
-        <button
-          class="danger-button wide-button"
-          type="button"
+        <UiButton
+          variant="danger"
+          block
           :disabled="!earlyAssassinTargetId"
           @click="earlyAssassinate"
         >
           确认刺杀 {{ playerLabel(earlyAssassinTargetId) }}
-        </button>
+        </UiButton>
       </section>
     </div>
 
@@ -1672,14 +1641,14 @@ function selfRoleArtworkFraming() {
         aria-modal="true"
         aria-label="湖中仙女查验历史"
       >
-        <button
-          class="modal-close"
-          type="button"
+        <UiIconButton
+          compact
+          class="dialog-close"
           aria-label="关闭仙女记录"
           @click="showLadyHistory = false"
         >
           <X :size="20" />
-        </button>
+        </UiIconButton>
         <span class="modal-icon"><Sparkles :size="25" /></span>
         <h2>仙女记录</h2>
         <p>查验关系公开，查验结果在游戏中保持私密</p>
@@ -1773,14 +1742,14 @@ function selfRoleArtworkFraming() {
         aria-modal="true"
         aria-label="组队投票复盘"
       >
-        <button
-          class="modal-close"
-          type="button"
+        <UiIconButton
+          compact
+          class="dialog-close"
           aria-label="关闭投票复盘"
           @click="showReplay = false"
         >
           <X :size="20" />
-        </button>
+        </UiIconButton>
         <span class="modal-icon"><History :size="25" /></span>
         <h2>
           {{ selectedReplayMission === null ? '投票复盘' : `第 ${selectedReplayMission} 轮复盘` }}

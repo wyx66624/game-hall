@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
+
+
+ArcadeGameRequestKind = Literal["undo", "draw", "score", "end_table"]
 
 
 def utc_now_iso() -> str:
@@ -19,12 +22,23 @@ class ArcadePlayer:
     seat: int
     avatar_url: str | None = None
     is_bot: bool = False
+    bot_difficulty: str | None = None
     is_guest: bool = False
     connected: bool = True
     disconnected_at: datetime | None = None
     disconnect_timeout_handled: bool = False
     disconnect_forfeited: bool = False
     left_room: bool = False
+
+
+@dataclass(frozen=True)
+class ArcadeSpectator:
+    id: str
+    account_id: str
+    name: str
+    target_player_id: str
+    avatar_url: str | None = None
+    is_guest: bool = False
 
 
 @dataclass
@@ -38,9 +52,20 @@ class ArcadeChatMessage:
 
 @dataclass
 class ArcadeGameRequest:
-    kind: str
+    kind: ArcadeGameRequestKind
     requester_id: str
     approved_player_ids: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True)
+class ArcadeUndoEntry:
+    player_id: str
+    state: Any
+
+
+def undo_entry_state(entry: Any) -> Any:
+    """Unwrap a tracked undo entry while accepting legacy raw snapshots."""
+    return entry.state if isinstance(entry, ArcadeUndoEntry) else entry
 
 
 @dataclass
@@ -50,6 +75,7 @@ class ArcadeRoom:
     host_id: str
     players: list[ArcadePlayer]
     state: Any
+    name: str = ""
     options: dict[str, Any] = field(default_factory=dict)
     listed: bool = True
     phase: str = "lobby"

@@ -1,8 +1,28 @@
 import { mount } from '@vue/test-utils'
-import { defaultGameRules, gameRuleLabels } from '../gameRules'
+import {
+  applyGameRuleChange,
+  defaultGameRules,
+  gameRuleLabels,
+  hasGameHandicap,
+} from '../gameRules'
 import GameRuleSettings from './GameRuleSettings.vue'
 
 describe('GameRuleSettings', () => {
+  it('keeps one night werewolf discussion untimed', () => {
+    const rules = defaultGameRules('one_night_werewolf')
+    const wrapper = mount(GameRuleSettings, {
+      props: {
+        gameKey: 'one_night_werewolf',
+        modelValue: rules,
+      },
+    })
+
+    expect(rules).not.toHaveProperty('discussionSeconds')
+    expect(gameRuleLabels('one_night_werewolf', rules)).toContain('不限时讨论')
+    expect(wrapper.text()).not.toContain('晨间讨论')
+    expect(wrapper.text()).not.toContain('3 分钟')
+  })
+
   it('keeps the court undercurrent story, role, and rules in one guide', async () => {
     const wrapper = mount(GameRuleSettings, {
       props: {
@@ -28,24 +48,29 @@ describe('GameRuleSettings', () => {
     expect(disclosure.text()).toContain('人数与身份配置')
     expect(disclosure.text()).toContain('赞成票必须过半才通过')
     expect(disclosure.text()).toContain('当前任务直接失败并计入一次失败任务')
-    expect(disclosure.text()).toContain('好人完成三个成功任务后')
+    expect(disclosure.text()).toContain('好人先完成三次成功任务')
     expect(disclosure.text()).toContain('梅林不知道谁是心怀异念之臣')
     expect(disclosure.text()).not.toContain('帮助梅林缩小派西维尔')
-    expect(disclosure.text()).toContain('5–9 人局为“心怀异念之臣 + 1 名随机授刃诱饵”')
+    expect(disclosure.text()).toContain('5–7 人局为“心怀异念之臣 + 1 名随机授刃诱饵”')
+    expect(disclosure.text()).toContain('8–10 人局增加到 2 名诱饵')
     expect(disclosure.text()).toContain('刺客不认识的奥伯伦')
     expect(disclosure.text()).toContain('奥伯伦不是固定候选')
     expect(disclosure.text()).toContain('授刃成功后，系统会向所有玩家公开持刃者')
     expect(disclosure.text()).toContain('完整胜负结算')
-    expect(disclosure.text()).toContain('王庭之内的刀')
+    expect(disclosure.text()).toContain('王庭之内的刀与影')
     expect(disclosure.text()).toContain('真正能够把刀刺向梅林的人，一直就在王庭之内')
-    expect(disclosure.text()).toContain('他知道那柄匕首握在谁的手里')
+    expect(disclosure.text()).toContain('他知道黑誓之刃握在谁的手里')
     expect(disclosure.text()).not.toContain('他不知道匕首落入了谁的手中')
-    expect(disclosure.text()).toContain('开局属于好人阵营')
-    expect(disclosure.text()).toContain('新模式终局规则')
-    expect(disclosure.text()).toContain('固定关闭湖中仙女与提前刺杀')
+    expect(disclosure.text()).toContain('开局是好人')
+    expect(disclosure.text()).toContain('王庭暗流的双终局')
+    expect(disclosure.text()).toContain('固定关闭湖中仙女、标准刺杀与提前刺杀')
     expect(disclosure.text()).toContain('可选角色规则：暗影梅林')
-    expect(disclosure.text()).toContain('除莫德雷德外所有邪恶角色的具体身份')
+    expect(disclosure.text()).toContain('暗影梅林是梅林分离后叛离本体的分身')
+    expect(disclosure.text()).toContain('梅林死亡时暗影梅林也必定消亡')
+    expect(disclosure.text()).toContain('准确知道梅林，也能准确辨认刺客、莫甘娜、奥伯伦与普通爪牙')
     expect(disclosure.text()).toContain('祓影议庭')
+    expect(disclosure.text()).toContain('第二次任务失败强制开启祓影议庭')
+    expect(disclosure.text()).not.toContain('是否开启祓影议庭')
     expect(disclosure.text()).not.toContain('暗刃议影')
     expect(disclosure.text()).toContain('祓影票')
     expect(disclosure.text()).not.toContain('裁影')
@@ -140,6 +165,7 @@ describe('GameRuleSettings', () => {
       '随机先手',
       '允许悔棋',
       '允许和棋',
+      '吃子提醒',
       '允许游客',
     ])
     expect(
@@ -151,6 +177,45 @@ describe('GameRuleSettings', () => {
         allowDraw: true,
       }),
     ).toEqual(['9 路棋盘', '房主先手', '禁止悔棋', '允许和棋', '贴目 0', '允许游客'])
+  })
+
+  it('renders international chess rules from its built-in module', async () => {
+    const rules = defaultGameRules('chess')
+    const wrapper = mount(GameRuleSettings, {
+      props: {
+        gameKey: 'chess',
+        modelValue: rules,
+      },
+    })
+
+    expect(rules).toEqual({
+      firstPlayer: 'random',
+      allowGuests: true,
+      allowSpectators: true,
+      allowUndo: true,
+      allowDraw: true,
+    })
+    expect(gameRuleLabels('chess', rules)).toEqual([
+      '随机先手',
+      '允许悔棋',
+      '允许和棋',
+      '允许游客',
+    ])
+    expect(wrapper.text()).toContain('首局先手')
+    expect(wrapper.text()).toContain('对局协商')
+    expect(wrapper.text()).toContain('允许悔棋')
+    expect(wrapper.text()).toContain('允许和棋')
+    expect(wrapper.text()).toContain('游客准入')
+    expect(wrapper.text()).toContain('第一人称观战')
+
+    const disableUndo = wrapper.findAll('button')
+      .find((button) => button.text().includes('真人撤回一步'))
+    await disableUndo?.trigger('click')
+
+    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toMatchObject({
+      allowUndo: false,
+      allowDraw: true,
+    })
   })
 
   it('offers classic, laizi, and no-shuffle Doudizhu modes', async () => {
@@ -205,8 +270,8 @@ describe('GameRuleSettings', () => {
 
     await eightDiscs?.trigger('click')
 
-    expect(defaultGameRules('hanoi')).toEqual({ discCount: 5 })
-    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual({ discCount: 8 })
+    expect(defaultGameRules('hanoi')).toEqual({ discCount: 5, allowSpectators: true })
+    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual({ discCount: 8, allowSpectators: true })
     expect(gameRuleLabels('hanoi', { discCount: 8 })).toEqual([
       '8 层圆盘',
       '理论最少 255 步',
@@ -230,6 +295,87 @@ describe('GameRuleSettings', () => {
     expect(wrapper.text()).toContain('整局不会写入任何玩家的个人战绩')
   })
 
+  it('offers a room-level capture reminder for Xiangqi', async () => {
+    const wrapper = mount(GameRuleSettings, {
+      props: {
+        gameKey: 'xiangqi',
+        modelValue: defaultGameRules('xiangqi'),
+      },
+    })
+    const captureHints = wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('当前可以吃到的敌子'))
+
+    expect(captureHints?.classes()).toContain('active')
+    await captureHints?.trigger('click')
+
+    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toMatchObject({
+      captureHintsEnabled: false,
+    })
+    expect(gameRuleLabels('xiangqi', { captureHintsEnabled: false })).toContain(
+      '关闭吃子提醒',
+    )
+  })
+
+  it('offers Xiangqi handicaps with only host or opponent as giver', async () => {
+    const wrapper = mount(GameRuleSettings, {
+      props: {
+        gameKey: 'xiangqi',
+        modelValue: defaultGameRules('xiangqi'),
+      },
+    })
+    const nine = wrapper.findAll('button').find((button) => button.text().trim() === '让九子')
+    expect(wrapper.text()).not.toContain('房主让子')
+
+    await nine?.trigger('click')
+    const rules = wrapper.emitted('update:modelValue')?.[0]?.[0] as Record<string, unknown>
+    await wrapper.setProps({ modelValue: rules })
+
+    expect(wrapper.text()).toContain('房主让子')
+    expect(wrapper.text()).toContain('对手让子')
+    expect(wrapper.text()).not.toContain('随机让子')
+    expect(wrapper.text()).not.toContain('首局先手')
+    expect(gameRuleLabels('xiangqi', rules)).toContain('让九子')
+  })
+
+  it('limits Go handicaps to 19 lines and zero komi', async () => {
+    const wrapper = mount(GameRuleSettings, {
+      props: {
+        gameKey: 'go',
+        modelValue: defaultGameRules('go'),
+      },
+    })
+    const six = wrapper.findAll('button').find((button) => button.text().trim() === '让 6 子')
+    await six?.trigger('click')
+    const rules = wrapper.emitted('update:modelValue')?.[0]?.[0] as Record<string, unknown>
+    expect(rules).toMatchObject({ boardSize: 19, komi: 0, handicap: 6 })
+
+    await wrapper.setProps({ modelValue: rules })
+    expect(wrapper.findAll('button').find((button) => button.text().trim() === '7.5')?.attributes('disabled')).toBeDefined()
+    expect(gameRuleLabels('go', rules)).toContain('让 6 子')
+
+    const thirteen = wrapper.findAll('button').find((button) => button.text().trim() === '13 路')
+    await thirteen?.trigger('click')
+    expect(wrapper.emitted('update:modelValue')?.at(-1)?.[0]).toMatchObject({
+      boardSize: 13,
+      handicap: 0,
+    })
+  })
+
+  it('keeps handicap constraints reusable outside the settings component', () => {
+    const rules = applyGameRuleChange(
+      'go',
+      defaultGameRules('go'),
+      'handicap',
+      9,
+    )
+
+    expect(rules).toMatchObject({ boardSize: 19, komi: 0, handicap: 9 })
+    expect(hasGameHandicap('go', rules)).toBe(true)
+    expect(hasGameHandicap('xiangqi', { handicap: 'none' })).toBe(false)
+    expect(hasGameHandicap('xiangqi', { handicap: 'rook' })).toBe(true)
+  })
+
   it('offers all three classic Minesweeper difficulties', async () => {
     const wrapper = mount(GameRuleSettings, {
       props: {
@@ -243,13 +389,70 @@ describe('GameRuleSettings', () => {
 
     await expert?.trigger('click')
 
-    expect(defaultGameRules('minesweeper')).toEqual({ difficulty: 'beginner' })
-    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual({ difficulty: 'expert' })
+    expect(defaultGameRules('minesweeper')).toEqual({ difficulty: 'beginner', allowSpectators: true })
+    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual({ difficulty: 'expert', allowSpectators: true })
     expect(gameRuleLabels('minesweeper', { difficulty: 'expert' })).toEqual([
       '高级',
       '16×30',
       '99 雷',
     ])
     expect(wrapper.text()).not.toContain('首局先手')
+  })
+
+  it('offers the three Critical Crossing durations without multiplayer settings', async () => {
+    const wrapper = mount(GameRuleSettings, {
+      props: {
+        gameKey: 'critical_crossing',
+        modelValue: defaultGameRules('critical_crossing'),
+      },
+    })
+    const critical = wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('10 秒 · 10 轮'))
+
+    await critical?.trigger('click')
+
+    expect(defaultGameRules('critical_crossing')).toEqual({
+      difficulty: '5s',
+      allowSpectators: true,
+    })
+    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual({
+      difficulty: '10s',
+      allowSpectators: true,
+    })
+    expect(gameRuleLabels('critical_crossing', { difficulty: '10s' })).toEqual([
+      '临界',
+      '10 秒目标',
+      '10 轮脉冲',
+    ])
+    expect(wrapper.text()).not.toContain('首局先手')
+    expect(wrapper.text()).toContain('第一人称观战')
+  })
+
+  it('offers timed and endless Tetris challenges', async () => {
+    const rules = defaultGameRules('tetris')
+    const wrapper = mount(GameRuleSettings, {
+      props: { gameKey: 'tetris', modelValue: rules },
+    })
+
+    expect(rules).toEqual({
+      challengeMode: 'timed',
+      durationSeconds: 180,
+      allowSpectators: true,
+    })
+    expect(wrapper.text()).toContain('1 分钟')
+    expect(wrapper.text()).toContain('3 分钟')
+    expect(wrapper.text()).toContain('5 分钟')
+    expect(gameRuleLabels('tetris', rules)[0]).toBe('3 分钟限时')
+
+    const endless = wrapper.findAll('button')
+      .find((button) => button.text().includes('直到方块堆到顶部'))
+    await endless?.trigger('click')
+    const updated = wrapper.emitted('update:modelValue')?.at(-1)?.[0] as Record<string, unknown>
+
+    expect(updated).toMatchObject({ challengeMode: 'endless' })
+    expect(gameRuleLabels('tetris', updated)[0]).toBe('无限挑战')
+    expect(wrapper.text()).not.toContain('首局先手')
+    expect(wrapper.text()).toContain('第一人称观战')
   })
 })

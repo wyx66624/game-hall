@@ -26,7 +26,6 @@ describe('ArcadeHome', () => {
           id: 'account-1',
           username: 'tester',
           playerName: '测试玩家',
-          nextRenameAt: null,
           createdAt: '2026-08-01T00:00:00Z',
         },
       },
@@ -38,6 +37,41 @@ describe('ArcadeHome', () => {
     await wrapper.get('[aria-label="打开设置"]').trigger('click')
 
     expect(wrapper.emitted('settings')).toHaveLength(1)
+  })
+
+  it('shows a compact return action on the matching game page', async () => {
+    localStorage.setItem('game-hall:arcade-session', JSON.stringify({
+      gameKey: 'go',
+      roomCode: 'R8H2',
+      playerId: 'player-1',
+      resumeToken: 'resume-1',
+    }))
+    const wrapper = mount(ArcadeHome, {
+      props: {
+        game: {
+          key: 'go',
+          name: '围棋',
+          players: '2 人',
+          description: '测试',
+        },
+        account: {
+          id: 'account-1',
+          username: 'tester',
+          playerName: '测试玩家',
+          createdAt: '2026-08-01T00:00:00Z',
+        },
+      },
+      global: { plugins: [createPinia()] },
+    })
+
+    const returnCard = wrapper.get('.resume-arcade-card')
+    expect(returnCard.text()).toContain('对局进行中')
+    expect(returnCard.text()).toContain('围棋')
+    expect(returnCard.text()).toContain('房间 R8H2')
+    expect(returnCard.text()).toContain('返回对局')
+
+    await returnCard.get('button').trigger('click')
+    expect(wrapper.emitted('resumeRoom')).toHaveLength(1)
   })
 
   it('opens a routed invitation in join mode with its room code', () => {
@@ -53,7 +87,6 @@ describe('ArcadeHome', () => {
           id: 'account-1',
           username: 'tester',
           playerName: '测试玩家',
-          nextRenameAt: null,
           createdAt: '2026-08-01T00:00:00Z',
         },
         invitedRoom: 'a1b2',
@@ -81,7 +114,6 @@ describe('ArcadeHome', () => {
           id: 'account-1',
           username: 'tester',
           playerName: '测试玩家',
-          nextRenameAt: null,
           createdAt: '2026-08-01T00:00:00Z',
         },
       },
@@ -126,7 +158,6 @@ describe('ArcadeHome', () => {
           id: 'account-1',
           username: 'tester',
           playerName: '测试玩家',
-          nextRenameAt: null,
           createdAt: '2026-08-01T00:00:00Z',
         },
       },
@@ -150,6 +181,7 @@ describe('ArcadeHome', () => {
       ladyEnabled: false,
       listed: true,
       allowGuests: true,
+      allowSpectators: true,
       earlyAssassinationEnabled: false,
     })
   })
@@ -171,7 +203,6 @@ describe('ArcadeHome', () => {
           id: 'account-1',
           username: 'tester',
           playerName: '测试玩家',
-          nextRenameAt: null,
           createdAt: '2026-08-01T00:00:00Z',
         },
       },
@@ -185,47 +216,11 @@ describe('ArcadeHome', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
 
-    expect(createRoom).toHaveBeenCalledWith('hanoi', { discCount: 6 })
+    expect(createRoom).toHaveBeenCalledWith('hanoi', { discCount: 6, allowSpectators: true })
     expect(startGame).toHaveBeenCalledOnce()
     expect(wrapper.text()).toContain('把整座圆盘移到最右侧')
     expect(wrapper.find('[data-testid="solo-challenge-icon"] svg').exists()).toBe(true)
     expect(wrapper.find('.solo-game-mark').exists()).toBe(false)
-  })
-
-  it('automatically creates and starts a single-player plugin room', async () => {
-    const pinia = createPinia()
-    const arcade = useArcadeStore(pinia)
-    const createRoom = vi.spyOn(arcade, 'createRoom').mockResolvedValue(true)
-    const startGame = vi.spyOn(arcade, 'startGame').mockResolvedValue()
-    const wrapper = mount(ArcadeHome, {
-      props: {
-        game: {
-          key: 'plugin-number-vault',
-          name: '数字密匣',
-          players: '1 人',
-          description: '六次机会破解秘密数字',
-        },
-        account: {
-          id: 'account-1',
-          username: 'tester',
-          playerName: '测试玩家',
-          nextRenameAt: null,
-          createdAt: '2026-08-01T00:00:00Z',
-        },
-      },
-      global: { plugins: [pinia] },
-    })
-
-    expect(wrapper.find('.multiplayer-match-launcher').exists()).toBe(false)
-    expect(wrapper.text()).toContain('自动创建单人房间')
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-
-    expect(createRoom).toHaveBeenCalledWith(
-      'plugin-number-vault',
-      expect.objectContaining({ listed: false, allowGuests: true }),
-    )
-    expect(startGame).toHaveBeenCalledOnce()
   })
 
   it('starts an expert Minesweeper challenge with classic rules', async () => {
@@ -245,7 +240,6 @@ describe('ArcadeHome', () => {
           id: 'account-1',
           username: 'tester',
           playerName: '测试玩家',
-          nextRenameAt: null,
           createdAt: '2026-08-01T00:00:00Z',
         },
       },
@@ -259,7 +253,7 @@ describe('ArcadeHome', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
 
-    expect(createRoom).toHaveBeenCalledWith('minesweeper', { difficulty: 'expert' })
+    expect(createRoom).toHaveBeenCalledWith('minesweeper', { difficulty: 'expert', allowSpectators: true })
     expect(startGame).toHaveBeenCalledOnce()
     expect(wrapper.text()).toContain('清除所有安全方格')
     expect(wrapper.find('[data-testid="solo-challenge-icon"] svg').exists()).toBe(true)
@@ -279,7 +273,6 @@ describe('ArcadeHome', () => {
           id: 'account-1',
           username: 'tester',
           playerName: '测试玩家',
-          nextRenameAt: null,
           createdAt: '2026-08-01T00:00:00Z',
         },
       },
@@ -292,6 +285,34 @@ describe('ArcadeHome', () => {
     expect(wrapper.text()).toContain('保持待命')
     expect(wrapper.text()).toContain('三轮平均计榜')
   })
+
+  it.each([
+    ['reaction', true],
+    ['hanoi', true],
+  ] as const)(
+    'uses the %s module capability to decide whether spectating is available',
+    (gameKey, expected) => {
+      const wrapper = mount(ArcadeHome, {
+        props: {
+          game: {
+            key: gameKey,
+            name: gameKey === 'reaction' ? '反应挑战' : '汉诺塔',
+            players: '1 人',
+            description: '测试',
+          },
+          account: {
+            id: 'account-1',
+            username: 'tester',
+            playerName: '测试玩家',
+            createdAt: '2026-08-01T00:00:00Z',
+          },
+        },
+        global: { plugins: [createPinia()] },
+      })
+
+      expect(wrapper.find('.spectator-browser').exists()).toBe(expected)
+    },
+  )
 
   it('shows and cleans an abandoned room without joining it', async () => {
     const pinia = createPinia()
@@ -323,7 +344,6 @@ describe('ArcadeHome', () => {
           id: 'account-1',
           username: 'tester',
           playerName: '测试玩家',
-          nextRenameAt: null,
           createdAt: '2026-08-01T00:00:00Z',
         },
       },

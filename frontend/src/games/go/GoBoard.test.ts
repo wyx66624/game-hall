@@ -84,6 +84,17 @@ function playingSnapshot(): ArcadeSnapshot {
 }
 
 describe('GoBoard', () => {
+  it('sizes the shared intersection lattice from the current board', () => {
+    const wrapper = mount(GoBoard, {
+      props: { snapshot: playingSnapshot() },
+      global: { plugins: [createPinia()] },
+    })
+
+    expect(wrapper.get('.intersection-board__lattice').attributes('viewBox')).toBe(
+      '0 0 9 9',
+    )
+  })
+
   it('shows star points and confirms touch moves on the second tap', async () => {
     const pinia = createPinia()
     const arcade = useArcadeStore(pinia)
@@ -111,6 +122,25 @@ describe('GoBoard', () => {
     await nextTick()
 
     expect(action).toHaveBeenCalledWith('place', { row: 4, column: 4 })
+  })
+
+  it('keeps the scoring request in the primary board actions', async () => {
+    const pinia = createPinia()
+    const arcade = useArcadeStore(pinia)
+    const request = vi
+      .spyOn(arcade, 'requestGameAction')
+      .mockResolvedValue(true)
+    const snapshot = playingSnapshot()
+    delete snapshot.actions.canRequestScore
+    const wrapper = mount(GoBoard, {
+      props: { snapshot },
+      global: { plugins: [pinia] },
+    })
+
+    expect(wrapper.get('.request-score-button').text()).toContain('申请点目')
+    await wrapper.get('.request-score-button').trigger('click')
+
+    expect(request).toHaveBeenCalledWith('score')
   })
 
   it('marks dead stones and exposes both scoring decisions', async () => {

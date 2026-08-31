@@ -11,8 +11,6 @@ export interface RevealArtworkFraming {
   scale: number
   originXPercent: number
   originYPercent: number
-  preserveFrame?: boolean
-  treatment?: 'codex-ink-wash'
 }
 
 export interface RoleSkinChoiceOption {
@@ -35,6 +33,7 @@ export interface RoleSkinLoadoutRoleOption {
   currentArtwork: string
   currentFraming: RevealArtworkFraming
   legacyAllUnlocked: boolean
+  eventAllUnlocked: boolean
   upgradeWinsRequired: number
   ultimateWinsRequired: number
   choices: RoleSkinChoiceOption[]
@@ -74,4 +73,10 @@ export interface ModeGuideContent {
     paragraphs: string[]
   }
   footer: string
+}
+
+export interface GameMetricItem {
+  label: string
+  value: string | number
+  tone?: 'default' | 'success' | 'warning' | 'danger'
 }

@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { CheckCircle2, Flag, Play } from '@lucide/vue'
+import { Calculator, CheckCircle2, Flag, Play } from '@lucide/vue'
 import { useArcadeStore } from '../../stores/arcade'
 import type { ArcadeSnapshot } from '../../types/arcade'
+import UiButton from '../../components/ui/UiButton.vue'
+import IntersectionBoard from '../shared/IntersectionBoard.vue'
 
 interface GoScore {
   black: number
@@ -152,10 +154,10 @@ function selectPoint(row: number, column: number, cell: number, event: MouseEven
       <p>标记有变化时，双方需要重新确认。对死活有争议，可以申请继续下棋。</p>
     </section>
 
-    <div
+    <IntersectionBoard
+      :size="game.boardSize"
       class="go-board"
       :class="{ scoring: isScoring }"
-      :style="{ '--board-size': game.boardSize }"
       :aria-label="`${game.boardSize} 路围棋棋盘`"
     >
       <template v-for="(row, rowIndex) in game.board" :key="rowIndex">
@@ -196,18 +198,28 @@ function selectPoint(row: number, column: number, cell: number, event: MouseEven
           />
         </button>
       </template>
-    </div>
+    </IntersectionBoard>
     <p v-if="snapshot.phase === 'playing' && isMyTurn" class="go-board-hint" aria-live="polite">
       {{ pendingMoveLabel }}
     </p>
 
     <div v-if="snapshot.phase === 'playing'" class="inline-actions">
-      <button type="button" :disabled="!isMyTurn || arcade.busy" @click="arcade.action('pass')">
+      <button type="button" data-ui-interaction="lift" :disabled="!isMyTurn || arcade.busy" @click="arcade.action('pass')">
         停一手
       </button>
-      <button type="button" class="arcade-danger-button" :disabled="arcade.busy" @click="arcade.action('resign')">
-        <Flag :size="17" />认输
+      <button
+        v-if="snapshot.actions.canRequestScore !== false"
+        type="button"
+        class="request-score-button"
+        data-ui-interaction="lift"
+        :disabled="arcade.busy"
+        @click="arcade.requestGameAction('score')"
+      >
+        <Calculator :size="17" />申请点目
       </button>
+      <UiButton variant="danger" compact :disabled="arcade.busy" @click="arcade.action('resign')">
+        <Flag :size="17" />认输
+      </UiButton>
       <small>本回合不落子；双方连续停一手后进入终局数子</small>
     </div>
 
@@ -222,12 +234,13 @@ function selectPoint(row: number, column: number, cell: number, event: MouseEven
         <button
           type="button"
           class="confirm-score-button"
+          data-ui-interaction="lift"
           :disabled="selfConfirmed || arcade.busy"
           @click="arcade.action('confirm_score')"
         >
           <CheckCircle2 :size="18" />{{ selfConfirmed ? '你已确认' : '确认死子和数子' }}
         </button>
-        <button type="button" :disabled="arcade.busy" @click="arcade.action('resume_play')">
+        <button type="button" data-ui-interaction="lift" :disabled="arcade.busy" @click="arcade.action('resume_play')">
           <Play :size="18" />{{ resumeLabel }}
         </button>
       </div>
@@ -259,45 +272,28 @@ function selectPoint(row: number, column: number, cell: number, event: MouseEven
 </template>
 
 <style scoped>
-.go-panel { min-width: 0; display: grid; gap: 14px; justify-items: center; }
+.go-panel { width: 100%; min-width: 0; display: grid; gap: 14px; justify-items: center; }
 .go-status { width: 100%; min-width: 0; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 16px; color: var(--muted); }
-.go-status strong { color: var(--gold); }
-.go-scoring-guide { width: min(100%, 700px); padding: 13px 15px; border: 1px solid color-mix(in srgb, var(--gold) 42%, var(--line)); border-radius: 13px; background: color-mix(in srgb, var(--gold) 8%, var(--surface)); text-align: center; }
-.go-scoring-guide strong { color: var(--gold); }
+.go-status strong { color: var(--accent); }
+.go-scoring-guide { width: min(100%, 700px); padding: 13px 15px; border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line)); border-radius: 13px; background: color-mix(in srgb, var(--accent) 8%, var(--surface)); text-align: center; }
+.go-scoring-guide strong { color: var(--accent); }
 .go-scoring-guide p { margin: 5px 0 0; color: var(--muted); line-height: 1.5; }
 .go-board {
-  --board-size: 19;
-  width: min(100%, 700px);
-  aspect-ratio: 1;
-  padding: 11px;
-  display: grid;
-  grid-template-columns: repeat(var(--board-size), 1fr);
-  border: 5px solid var(--game-board-frame, #70431d);
-  border-radius: 12px;
-  background-color: var(--game-board-surface, #d8aa63);
-  background-image: var(--game-board-texture, repeating-linear-gradient(2deg, rgba(255, 245, 205, .06) 0 2px, rgba(94, 53, 20, .035) 3px 6px));
-  box-shadow:
-    inset 0 0 0 2px var(--game-board-highlight, rgba(255, 228, 169, .34)),
-    inset 0 0 26px rgba(88, 43, 10, .2),
-    0 20px 50px #0006,
-    0 0 0 1px color-mix(in srgb, var(--gold) 24%, transparent);
+  --board-padding: 11px;
 }
-.go-board.scoring { box-shadow: 0 20px 50px #0006, 0 0 0 3px color-mix(in srgb, var(--gold) 45%, transparent); }
+.go-board.scoring { --board-status-ring: 0 0 0 3px color-mix(in srgb, var(--accent) 45%, transparent); }
 .go-point {
   position: relative;
-  min-width: 0;
   padding: 0;
   border: 0;
-  background:
-    linear-gradient(var(--game-board-line, #563519), var(--game-board-line, #563519)) center / 100% 1px no-repeat,
-    linear-gradient(90deg, var(--game-board-line, #563519), var(--game-board-line, #563519)) center / 1px 100% no-repeat;
+  background: transparent;
 }
 .go-point:disabled { opacity: 1; }
 .go-point:not(:disabled) { cursor: crosshair; }
 .go-point:focus-visible { border-radius: 50%; outline-offset: -3px; }
-.go-point.star::before { content: ''; position: absolute; inset: 40%; z-index: 1; border-radius: 50%; background: var(--game-board-line, #513016); }
+.go-point.star::before { content: ''; position: absolute; z-index: 1; top: 50%; left: 50%; width: clamp(4px, 18%, 7px); aspect-ratio: 1; border-radius: 50%; background: var(--game-board-line, #513016); box-shadow: 0 0 0 1px rgba(0, 0, 0, .2); transform: translate(-50%, -50%); }
 .go-board.scoring .go-point:not(:disabled) { cursor: pointer; }
-.go-stone { position: absolute; inset: 3%; z-index: 2; border-radius: 50%; box-shadow: inset -2px -3px 4px #0005, 0 2px 5px #0008; transition: opacity .15s, transform .15s; }
+.go-stone { position: absolute; inset: 4%; z-index: 2; border-radius: 50%; box-shadow: inset 2px 2px 3px rgba(255, 255, 255, .14), inset -3px -4px 5px rgba(0, 0, 0, .42), 0 1px 1px rgba(255, 232, 177, .15), 0 4px 7px rgba(28, 15, 5, .5); transition: opacity .15s, transform .15s; }
 .go-stone.black { background: var(--game-black-stone, radial-gradient(circle at 35% 30%, #555, #050505 68%)); }
 .go-stone.white { border: 1px solid var(--game-white-stone-border, rgba(76, 56, 32, .22)); background: var(--game-white-stone, radial-gradient(circle at 35% 30%, white, #d7d2c8 72%)); }
 .go-stone.latest::after { content: ''; position: absolute; inset: 37%; border-radius: 50%; background: #d84f42; box-shadow: 0 0 0 1px rgba(255, 238, 210, .62); }
@@ -308,17 +304,17 @@ function selectPoint(row: number, column: number, cell: number, event: MouseEven
 .go-stone.dead { opacity: .38; transform: scale(.88); }
 .go-stone.dead::after { content: '×'; position: absolute; inset: -20%; display: grid; place-items: center; border-radius: 50%; color: #8d1717; background: rgba(255, 230, 210, .55); font-size: clamp(14px, 2.4vw, 26px); font-weight: 950; }
 .inline-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
-.inline-actions button:not(.arcade-danger-button) { border: 1px solid var(--line); border-radius: 12px; padding: 10px 18px; color: var(--text); background: var(--surface); }
+.inline-actions button:not(.ui-button--danger) { border: 1px solid var(--line); border-radius: 12px; padding: 10px 18px; color: var(--text); background: var(--surface); }
 .inline-actions small { flex-basis: 100%; color: var(--muted); text-align: center; }
 .go-scoring-actions { width: min(100%, 700px); display: grid; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
 .go-scoring-actions p { margin: 0; color: var(--muted); text-align: center; }
 .go-scoring-actions > div { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
 .go-scoring-actions button { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid var(--line); border-radius: 11px; color: var(--text); background: transparent; font-weight: 850; }
-.go-scoring-actions .confirm-score-button { border-color: color-mix(in srgb, var(--gold) 48%, var(--line)); color: var(--gold); background: color-mix(in srgb, var(--gold) 8%, transparent); }
+.go-scoring-actions .confirm-score-button { border-color: color-mix(in srgb, var(--accent) 48%, var(--line)); color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .go-scoring-actions button:disabled { opacity: .58; }
 .go-score-card { width: min(100%, 700px); display: grid; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
 .go-score-card header { display: flex; align-items: center; justify-content: space-between; }
-.go-score-card header strong { color: var(--gold); }
+.go-score-card header strong { color: var(--accent); }
 .go-score-card header span, .go-score-card p, .go-score-breakdown span { color: var(--muted); }
 .go-score-breakdown { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
 .go-score-breakdown article { display: grid; gap: 4px; padding: 11px; border: 1px solid var(--line); border-radius: 11px; }
@@ -330,7 +326,10 @@ function selectPoint(row: number, column: number, cell: number, event: MouseEven
   .go-scoring-guide, .go-scoring-actions, .go-score-card { width: 100%; }
   .go-scoring-guide { text-align: left; }
   .go-scoring-actions > div, .go-score-breakdown { grid-template-columns: 1fr; }
-  .go-board { width: min(100%, 700px); padding: 7px; border-width: 4px; }
+  .go-board { --board-padding: 7px; --board-border-width: 4px; }
+}
+@media (orientation: landscape) and (max-width: 980px) and (max-height: 600px) {
+  .go-board { --board-max-width: min(58vw, calc(100svh - 96px)); }
 }
 @media (hover: none) {
   .go-point:hover .go-preview:not(.active) { opacity: 0; transform: scale(.82); }

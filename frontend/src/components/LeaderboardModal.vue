@@ -1,128 +1,122 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
-import { LoaderCircle, Trophy, X } from '@lucide/vue'
+import { LoaderCircle, Trophy } from '@lucide/vue'
+import { useLatestAsyncResource } from '../composables/useLatestAsyncResource'
+import { leaderboardPresentation } from '../game-platform/records'
 import { loadLeaderboard, type LeaderboardEntry } from '../stats'
 import AvatarImage from './AvatarImage.vue'
+import BaseModal from './ui/BaseModal.vue'
 
-const props = defineProps<{ accountId: string; gameKey: string; gameName: string; gameMode?: string }>()
+const props = withDefaults(defineProps<{
+  accountId: string
+  gameKey: string
+  gameName: string
+  gameMode?: string
+  fixedGameMode?: boolean
+}>(), {
+  fixedGameMode: false,
+})
 defineEmits<{ close: [] }>()
 
-const players = ref<LeaderboardEntry[]>([])
-const loading = ref(true)
-const error = ref<string | null>(null)
-const activeGameMode = ref<string | undefined>(
-  props.gameMode ?? (props.gameKey === 'avalon' ? 'standard' : undefined),
+const presentation = leaderboardPresentation(props.gameKey)
+const activeGameMode = ref<string | undefined>(props.gameMode ?? presentation.defaultMode)
+const activeGameVariant = ref<string | undefined>(
+  presentation.defaultVariant?.(activeGameMode.value),
 )
+const {
+  data: players,
+  loading,
+  error,
+  execute: executeLoad,
+} = useLatestAsyncResource<LeaderboardEntry[]>(() => [], '读取排行榜失败')
 
-function formatDuration(milliseconds: number | undefined): string {
-  if (milliseconds === undefined) return '—'
-  const seconds = Math.floor(milliseconds / 1000)
-  const tenths = Math.floor(milliseconds % 1000 / 100)
-  return `${seconds}.${tenths} 秒`
+function selectFilter(mode: string, variant?: string) {
+  activeGameMode.value = mode
+  activeGameVariant.value = variant
 }
 
-function difficultyLabel(value: string | undefined): string {
-  if (value === 'expert') return '高级'
-  if (value === 'intermediate') return '中级'
-  if (value === 'beginner') return '初级'
-  return ''
-}
-
-async function loadPlayers() {
-  loading.value = true
-  error.value = null
-  try {
-    players.value = await loadLeaderboard(props.gameKey, activeGameMode.value)
-  } catch (caught) {
-    error.value = caught instanceof Error ? caught.message : '读取排行榜失败'
-  } finally {
-    loading.value = false
-  }
+function loadPlayers() {
+  return executeLoad(() => loadLeaderboard(
+    props.gameKey,
+    activeGameMode.value,
+    activeGameVariant.value,
+  ))
 }
 
 onMounted(loadPlayers)
-watch(activeGameMode, loadPlayers)
+watch([activeGameMode, activeGameVariant], loadPlayers)
 </script>
 
 <template>
-  <div class="modal-backdrop" @click.self="$emit('close')">
-    <section class="modal-card leaderboard-modal" role="dialog" aria-modal="true">
-      <button class="modal-close" type="button" aria-label="关闭排行榜" @click="$emit('close')">
-        <X :size="20" />
-      </button>
+  <BaseModal
+    aria-label="排行榜"
+    panel-class="leaderboard-modal"
+    close-label="关闭排行榜"
+    mobile-sheet
+    @close="$emit('close')"
+  >
       <span class="modal-icon"><Trophy :size="25" /></span>
       <h2>
-        {{ props.gameName }}{{ props.gameKey === 'avalon' ? ` · ${activeGameMode === 'court_undercurrent' ? '王庭暗流' : '标准模式'}` : difficultyLabel(activeGameMode) }}排行榜
+        {{ props.gameName }}{{ presentation.titleSuffix?.(activeGameMode, activeGameVariant) ?? '' }}排行榜
       </h2>
-      <p>{{ props.gameKey === 'reaction' ? '按个人历史最佳三轮平均时间排序，数值越低越快。' : props.gameKey === 'schulte' ? '按个人最快完成时间排序，数值越低越快。' : props.gameKey === 'minesweeper' ? '三种难度独立排名，按个人最快通关时间排序。' : props.gameKey === 'hanoi' ? '按累计通关次数排序，同次数时优先更早完成挑战的玩家。' : '按胜场排序，同胜场时依次比较胜率和有效场次。' }}</p>
+      <p>{{ presentation.description }}</p>
 
       <div
-        v-if="props.gameKey === 'avalon' && !props.gameMode"
+        v-if="presentation.filters?.length && !props.fixedGameMode"
         class="stats-mode-tabs"
         role="group"
-        aria-label="筛选阿瓦隆模式排行榜"
+        :aria-label="`筛选${props.gameName}模式排行榜`"
+        :style="{ '--stats-mode-columns': Math.min(presentation.filters.length, 4) }"
       >
         <button
+          v-for="filter in presentation.filters"
+          :key="`${filter.mode}-${filter.variant ?? 'default'}`"
           type="button"
-          :class="{ active: activeGameMode === 'standard' }"
-          @click="activeGameMode = 'standard'"
+          data-ui-interaction="choice"
+          :class="{
+            active:
+              activeGameMode === filter.mode &&
+              activeGameVariant === filter.variant,
+          }"
+          @click="selectFilter(filter.mode, filter.variant)"
         >
-          标准模式
-        </button>
-        <button
-          type="button"
-          :class="{ active: activeGameMode === 'court_undercurrent' }"
-          @click="activeGameMode = 'court_undercurrent'"
-        >
-          王庭暗流
+          {{ filter.label }}
         </button>
       </div>
 
       <div v-if="loading" class="stats-loading">
         <LoaderCircle :size="24" /> 正在读取排行…
       </div>
-      <div v-else-if="players.length" class="leaderboard-list">
-        <div
+      <div v-else-if="error" class="account-error leaderboard-error" role="alert">
+        {{ error }}
+      </div>
+      <ol v-else-if="players.length" class="leaderboard-list">
+        <li
           v-for="player in players"
           :key="player.accountId"
+          class="leaderboard-entry"
           :class="{ self: player.accountId === props.accountId }"
         >
-          <b :class="`rank-${player.rank}`">{{ player.rank }}</b>
+          <b class="leaderboard-rank" :class="`rank-${player.rank}`">{{ player.rank }}</b>
           <AvatarImage
             class="leaderboard-avatar"
             :src="player.avatarUrl"
             :name="player.playerName"
           />
-          <span>
+          <span class="leaderboard-identity">
             <strong>{{ player.playerName }}</strong>
-            <small v-if="props.gameKey === 'reaction'">{{ player.games }} 次测试 · 总平均 {{ player.averageMs }} ms</small>
-            <small v-else-if="props.gameKey === 'schulte'">{{ player.games }} 次挑战 · 平均 {{ formatDuration(player.averageMs) }}</small>
-            <small v-else-if="props.gameKey === 'minesweeper'">{{ player.games }} 次通关 · 平均 {{ formatDuration(player.averageMs) }}</small>
-            <small v-else-if="props.gameKey === 'hanoi'">{{ player.games }} 次挑战 · {{ player.wins }} 次通关</small>
-            <small v-else>
-              {{ player.wins }} 胜<span v-if="player.draws"> · {{ player.draws }} 和</span> / {{ player.games }} 场
-            </small>
+            <small>{{ presentation.entryDetail(player) }}</small>
           </span>
-          <em>{{ props.gameKey === 'reaction' ? `${player.bestMs} ms` : ['schulte', 'minesweeper'].includes(props.gameKey) ? formatDuration(player.bestMs) : props.gameKey === 'hanoi' ? `${player.wins} 次` : `${player.winRate}%` }}</em>
-        </div>
-      </div>
+          <em class="leaderboard-score">{{ presentation.entryScore(player) }}</em>
+        </li>
+      </ol>
       <div v-else class="stats-empty">还没有符合条件的真人对局</div>
-      <p class="leaderboard-note">{{ props.gameKey === 'reaction' ? '排行榜采用完成三轮后的平均反应时间。' : props.gameKey === 'schulte' ? '排行榜采用服务端计时，并验证 1–25 的完整点击顺序。' : props.gameKey === 'minesweeper' ? '仅成功清除全部安全方格的服务端计时成绩会进入排行榜。' : props.gameKey === 'hanoi' ? '不同层数都会累计为一次有效通关，详细步数和时间保存在个人战绩中。' : '含 AI 的测试局不会计入排行榜。' }}</p>
-      <p v-if="error" class="account-error" role="alert">{{ error }}</p>
-    </section>
-  </div>
+      <p class="leaderboard-note">{{ presentation.note }}</p>
+  </BaseModal>
 </template>
 
 <style scoped>
-.leaderboard-list > div {
-  grid-template-columns: auto auto minmax(0, 1fr) auto;
-}
-
-.leaderboard-avatar {
-  width: 39px;
-  height: 39px;
-  border: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line));
-  border-radius: 12px;
-  background: rgba(0, 0, 0, .16);
+.leaderboard-error {
+  margin: 16px 0;
 }
 </style>

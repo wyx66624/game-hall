@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import hashlib
-import secrets
+import asyncio
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
+from backend.app.arcade.bots import ArcadeBotService, BotAction
 from backend.app.arcade.models import (
     ArcadeChatMessage,
     ArcadePlayer,
@@ -13,7 +14,7 @@ from backend.app.arcade.models import (
 )
 from backend.app.games.base import GameRuleError
 
-from .bots import advance_ai_players
+from .bots import choose_ai_action
 from .engine import GameEngine as AvalonRulesEngine
 from .engine import GameRuleError as AvalonRuleError
 from .models import (
@@ -25,6 +26,7 @@ from .models import (
     Player,
     Room,
 )
+from .records import persist_avalon_match
 from .views import build_player_view
 
 
@@ -102,7 +104,6 @@ class AvalonEngine:
         domain = self._domain(room)
         try:
             self.rules.start_game(domain, room.host_id)
-            advance_ai_players(domain, self.rules)
         except AvalonRuleError as error:
             raise GameRuleError(str(error)) from error
         self._sync_outer(room, domain)
@@ -117,9 +118,7 @@ class AvalonEngine:
         domain = self._domain(room)
         actor_id = player.id
         try:
-            if action == "add_ai":
-                self._add_ai(room, domain, actor_id)
-            elif action == "confirm_role":
+            if action == "confirm_role":
                 self.rules.confirm_role(domain, actor_id)
             elif action == "propose_team":
                 self.rules.propose_team(
@@ -184,8 +183,6 @@ class AvalonEngine:
                 )
             else:
                 raise GameRuleError("不支持这个阿瓦隆操作")
-            if action != "add_ai":
-                advance_ai_players(domain, self.rules)
         except AvalonRuleError as error:
             raise GameRuleError(str(error)) from error
         self._sync_outer(room, domain)
@@ -254,8 +251,12 @@ class AvalonEngine:
         domain = self._domain(room)
         return build_player_view(domain, domain.player(viewer.id), self.rules)
 
+    def choose_bot_action(self, room: ArcadeRoom) -> BotAction | None:
+        return choose_ai_action(self._domain(room), self.rules)
+
     def repair_restored_room(self, room: ArcadeRoom) -> bool:
         domain = self._domain(room)
+        self._repair_legacy_domain(domain, reset_lock=True)
         repaired = self.rules.resolve_restored_exile_council_assassination(
             domain
         )
@@ -263,7 +264,16 @@ class AvalonEngine:
             not repaired
             and domain.phase == Phase.EXILE_COUNCIL_ASSASSINATION_TARGET
         ):
-            advance_ai_players(domain, self.rules)
+            ArcadeBotService().advance(
+                room,
+                self,
+                lambda selected: self.act(
+                    room,
+                    room.player(selected.player_id),
+                    selected.action,
+                    dict(selected.payload),
+                ),
+            )
             repaired = domain.phase != Phase.EXILE_COUNCIL_ASSASSINATION_TARGET
         if repaired:
             self._sync_outer(room, domain)
@@ -283,7 +293,7 @@ class AvalonEngine:
         return role, alignment, domain_player.alignment == domain.winner
 
     def persist_match(self, room: ArcadeRoom, store: Any) -> bool:
-        return bool(store.record_match(self._domain(room)))
+        return persist_avalon_match(self._domain(room), store)
 
     def _domain(self, room: ArcadeRoom) -> Room:
         domain = room.state
@@ -296,24 +306,7 @@ class AvalonEngine:
             )
             room.state = domain
 
-        if not hasattr(domain.settings, "shadow_merlin_enabled"):
-            domain.settings.shadow_merlin_enabled = False
-        legacy_defaults: dict[str, Any] = {
-            "shadow_merlin_transformed": False,
-            "exile_council_triggered": False,
-            "exile_council_open_votes": {},
-            "exile_council_target_votes": {},
-            "exile_council_opened": None,
-            "exile_council_assassination_decisions": {},
-            "exile_council_assassination_chosen": None,
-            "exile_council_assassination_targets": {},
-            "exile_council_assassination_target_id": None,
-            "exile_council_exile_target_id": None,
-            "exile_council_exile_success": None,
-        }
-        for field_name, default in legacy_defaults.items():
-            if not hasattr(domain, field_name):
-                setattr(domain, field_name, default)
+        self._repair_legacy_domain(domain)
 
         existing = {player.id: player for player in domain.players}
         synchronized_players: list[Player] = []
@@ -364,6 +357,48 @@ class AvalonEngine:
         domain.host_offline_since = room.host_offline_since
         return domain
 
+    @staticmethod
+    def _repair_legacy_domain(
+        domain: Room,
+        *,
+        reset_lock: bool = False,
+    ) -> None:
+        if not hasattr(domain.settings, "mode"):
+            domain.settings.mode = AvalonMode.STANDARD
+        if not hasattr(domain.settings, "shadow_merlin_enabled"):
+            domain.settings.shadow_merlin_enabled = False
+        legacy_defaults: dict[str, Any] = {
+            "ending_route": None,
+            "dagger_candidate_ids": [],
+            "dagger_target_id": None,
+            "dagger_hit": None,
+            "transformed_player_id": None,
+            "dissenting_assassination_target_id": None,
+            "shadow_merlin_transformed": False,
+            "exile_council_triggered": False,
+            "exile_council_open_votes": {},
+            "exile_council_target_votes": {},
+            "exile_council_opened": None,
+            "exile_council_assassination_decisions": {},
+            "exile_council_assassination_chosen": None,
+            "exile_council_assassination_targets": {},
+            "exile_council_assassination_target_id": None,
+            "exile_council_exile_target_id": None,
+            "exile_council_exile_success": None,
+        }
+        for field_name, default in legacy_defaults.items():
+            if not hasattr(domain, field_name):
+                setattr(domain, field_name, default)
+        if reset_lock:
+            domain.lock = asyncio.Lock()
+        for player in domain.players:
+            player.alignment_override = getattr(
+                player, "alignment_override", None
+            )
+            player.disconnect_forfeited = getattr(
+                player, "disconnect_forfeited", False
+            )
+
     def _sync_outer(self, room: ArcadeRoom, domain: Room) -> None:
         allow_guests = room.options.get("allowGuests", True)
         room.state = domain
@@ -405,42 +440,6 @@ class AvalonEngine:
             room.win_reason = None
             room.ended_at = None
 
-    def _add_ai(
-        self, room: ArcadeRoom, domain: Room, actor_id: str
-    ) -> None:
-        if domain.phase != Phase.LOBBY:
-            raise GameRuleError("只能在等待房间添加 AI 玩家")
-        if room.host_id != actor_id:
-            raise GameRuleError("只有房主可以添加 AI 玩家")
-        if len(room.players) >= self.max_players:
-            raise GameRuleError("房间已经满员")
-
-        existing_names = {player.name.casefold() for player in room.players}
-        number = 1
-        while f"AI玩家 {number}".casefold() in existing_names:
-            number += 1
-        player_id = f"bot-{secrets.token_urlsafe(8)}"
-        token_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
-        arcade_player = ArcadePlayer(
-            id=player_id,
-            account_id=f"bot:{player_id}",
-            name=f"AI玩家 {number}",
-            token_hash=token_hash,
-            seat=len(room.players),
-            is_bot=True,
-        )
-        room.players.append(arcade_player)
-        domain.players.append(
-            Player(
-                id=player_id,
-                name=arcade_player.name,
-                token_hash=token_hash,
-                seat=arcade_player.seat,
-                is_bot=True,
-            )
-        )
-        domain.revision += 1
-
     @staticmethod
     def _apply_options(domain: Room, options: dict[str, Any]) -> None:
         normalized = AvalonEngine.room_options(options)
@@ -480,6 +479,7 @@ class AvalonEngine:
     @classmethod
     def migrate_legacy_room(cls, legacy: Room) -> ArcadeRoom:
         engine = cls()
+        engine._repair_legacy_domain(legacy, reset_lock=True)
         players = [
             ArcadePlayer(
                 id=player.id,
@@ -489,6 +489,7 @@ class AvalonEngine:
                 seat=player.seat,
                 avatar_url=player.avatar_url,
                 is_bot=player.is_bot,
+                bot_difficulty="normal" if player.is_bot else None,
                 connected=player.connected,
                 disconnected_at=player.disconnected_at,
                 disconnect_timeout_handled=player.disconnect_forfeited,
@@ -556,3 +557,17 @@ class AvalonEngine:
             host_offline_since=legacy.host_offline_since,
         )
         return room
+
+    def restore_legacy_rooms(
+        self,
+        state: Mapping[str, Any],
+    ) -> dict[str, ArcadeRoom]:
+        """Migrate rooms saved before Avalon joined the shared Arcade store."""
+        saved_rooms = state.get(self.key)
+        if not isinstance(saved_rooms, dict):
+            return {}
+        return {
+            code: self.migrate_legacy_room(legacy)
+            for code, legacy in saved_rooms.items()
+            if isinstance(code, str) and isinstance(legacy, Room)
+        }

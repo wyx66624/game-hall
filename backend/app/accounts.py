@@ -4,65 +4,55 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import case, delete, func, insert, select, update
+from sqlalchemy import case, delete, func, insert, inspect, or_, select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
 from .database import (
     account_sessions,
     build_engine,
+    email_send_quotas,
+    email_verification_challenges,
     games,
     match_players,
     matches,
     metadata,
     normalize_database_url,
-    player_name_claims,
+    registration_email_challenges,
     users,
 )
-from .games.avalon.models import ROLE_ALIGNMENT, Room, Role
+from .email_delivery import (
+    BIND_EMAIL_PURPOSE,
+    REGISTER_EMAIL_PURPOSE,
+    RESET_PASSWORD_PURPOSE,
+    UNBIND_EMAIL_PURPOSE,
+    EmailPolicy,
+)
+from .games.definition import GameRecordQueryError
+from .games.registry import GAME_NAMES, GAME_REGISTRY, game_registration
 
 
 logger = logging.getLogger(__name__)
 SESSION_LIFETIME = timedelta(days=30)
-PLAYER_NAME_CHANGE_INTERVAL = timedelta(days=30)
 USERNAME_MIN_LENGTH = 2
 USERNAME_MAX_LENGTH = 50
-GAME_KEY = "avalon"
-# Accounts present when role progression shipped retain the complete skin library.
-AVALON_ROLE_SKIN_PROGRESSION_START = datetime(2026, 8, 2, 17, 18, 0)
-AVALON_ROLE_SKIN_ROLES = (
-    "merlin",
-    "percival",
-    "loyal_servant",
-    "assassin",
-    "morgana",
-    "mordred",
-    "oberon",
-    "minion",
+REGISTRATION_USERNAME_PATTERN = re.compile(r"[A-Za-z0-9._@+-]+")
+EMAIL_MAX_LENGTH = 254
+EMAIL_LOCAL_PART_PATTERN = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$"
 )
-AVALON_ROLE_SKIN_UPGRADE_WINS = 2
-AVALON_ROLE_SKIN_ULTIMATE_WINS = 5
-GAME_NAMES = {
-    "avalon": "阿瓦隆",
-    "gomoku": "五子棋",
-    "xiangqi": "中国象棋",
-    "go": "围棋",
-    "poker": "德州扑克",
-    "doudizhu": "斗地主",
-    "junqi": "军旗",
-    "reaction": "反应挑战",
-    "schulte": "舒尔特方格",
-    "minesweeper": "扫雷",
-    "hanoi": "汉诺塔",
-}
-TIME_TRIAL_GAMES = {"reaction", "schulte", "minesweeper"}
+SCORED_GAME_KEYS = GAME_REGISTRY.scored_game_keys
 AVATAR_PRESET_IDS = (
     "moon-fox",
     "jade-owl",
@@ -75,6 +65,20 @@ AVATAR_PRESET_IDS = (
 )
 
 
+def _is_valid_account_username(username: str) -> bool:
+    return (
+        USERNAME_MIN_LENGTH <= len(username) <= USERNAME_MAX_LENGTH
+        and REGISTRATION_USERNAME_PATTERN.fullmatch(username) is not None
+    )
+
+
+def _game_score_kind(game_key: str | None) -> str:
+    if game_key is None:
+        return "outcome"
+    definition = game_registration(game_key)
+    return definition.records.score_kind if definition else "outcome"
+
+
 class AccountError(ValueError):
     pass
 
@@ -84,9 +88,10 @@ class Account:
     id: str
     username: str
     player_name: str
-    player_name_changed_at: str | None
     avatar_preset: str
     avatar_token: str | None
+    email: str | None
+    email_verified_at: str | None
     created_at: str
 
     @property
@@ -99,24 +104,34 @@ class Account:
             return f"/api/avatars/{self.avatar_token}"
         return f"/avatars/{self.avatar_preset}.webp"
 
+    @property
+    def username_migration_required(self) -> bool:
+        return not _is_valid_account_username(self.username)
+
     def as_dict(self) -> dict[str, str | bool | None]:
-        next_rename_at = None
-        if self.player_name_changed_at is not None:
-            changed_at = datetime.fromisoformat(self.player_name_changed_at)
-            next_rename_at = AccountStore._iso_datetime(
-                changed_at + PLAYER_NAME_CHANGE_INTERVAL
-            )
         return {
             "id": self.id,
             "username": self.username,
             "playerName": self.player_name,
-            "nextRenameAt": next_rename_at,
             "avatarType": self.avatar_type,
             "avatarPreset": self.avatar_preset,
             "avatarUrl": self.avatar_url,
+            "email": self.email,
+            "emailVerified": self.email_verified_at is not None,
+            "usernameMigrationRequired": self.username_migration_required,
             "createdAt": self.created_at,
             "isGuest": False,
         }
+
+
+@dataclass(frozen=True)
+class EmailChallenge:
+    id: str
+    account_id: str | None
+    email: str
+    purpose: str
+    code: str
+    expires_at: str
 
 
 class AccountStore:
@@ -129,7 +144,9 @@ class AccountStore:
         if self._initialized:
             return
         if self.engine.dialect.name == "sqlite":
+            self._upgrade_local_sqlite_schema()
             metadata.create_all(self.engine)
+            self._ensure_local_sqlite_indexes()
         now = self._now()
         with self.engine.begin() as connection:
             existing_games = set(
@@ -155,6 +172,58 @@ class AccountStore:
                 )
         self._initialized = True
 
+    def _upgrade_local_sqlite_schema(self) -> None:
+        """Keep the migration-free local SQLite database compatible.
+
+        Production databases are upgraded by Alembic before the app starts. The
+        local fallback database is created directly from SQLAlchemy metadata, so
+        an existing file also needs the one historical column rename that
+        ``create_all`` cannot apply on its own.
+        """
+        inspector = inspect(self.engine)
+        with self.engine.begin() as connection:
+            table_names = set(inspector.get_table_names())
+            if "match_players" in table_names:
+                match_columns = {
+                    column["name"]
+                    for column in inspector.get_columns("match_players")
+                }
+                if (
+                    "score_ms" in match_columns
+                    and "score_value" not in match_columns
+                ):
+                    connection.exec_driver_sql(
+                        "ALTER TABLE match_players "
+                        "RENAME COLUMN score_ms TO score_value"
+                    )
+                    logger.info("Upgraded local SQLite match score column")
+            if "users" in table_names:
+                user_columns = {
+                    column["name"]
+                    for column in inspector.get_columns("users")
+                }
+                email_columns = {
+                    "email": "VARCHAR(254)",
+                    "email_key": "VARCHAR(254)",
+                    "email_verified_at": "DATETIME",
+                }
+                for name, sql_type in email_columns.items():
+                    if name not in user_columns:
+                        connection.exec_driver_sql(
+                            f"ALTER TABLE users ADD COLUMN {name} {sql_type}"
+                        )
+                        logger.info(
+                            "Upgraded local SQLite account email column",
+                            extra={"column": name},
+                        )
+
+    def _ensure_local_sqlite_indexes(self) -> None:
+        with self.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_users_email_key "
+                "ON users (email_key)"
+            )
+
     def ping(self) -> None:
         with self.engine.connect() as connection:
             connection.execute(select(1)).scalar_one()
@@ -163,52 +232,100 @@ class AccountStore:
         self.engine.dispose()
 
     def register(
-        self, username: str, password: str, player_name: str
+        self,
+        username: str,
+        password: str,
+        player_name: str,
+        *,
+        email: str | None = None,
+        email_code: str | None = None,
+        policy: EmailPolicy | None = None,
+        now: datetime | None = None,
     ) -> tuple[Account, str]:
-        normalized_username, username_key = self._normalize_username(username)
+        normalized_username, username_key = self._normalize_username(
+            username,
+            registration=True,
+        )
         normalized_name, name_key = self._normalize_player_name(player_name)
         self._validate_password(password)
+        normalized_email: str | None = None
+        email_key: str | None = None
+        if email is not None or email_code is not None:
+            if not email or not email_code or policy is None:
+                raise AccountError("填写邮箱后必须输入邮箱验证码")
+            normalized_email, email_key = self._normalize_email(email)
+            self._validate_email_code(email_code)
         salt = secrets.token_bytes(16)
         password_hash = self._password_hash(password, salt)
-        created_at = self._now()
+        created_at = now or self._now()
         avatar_preset = secrets.choice(AVATAR_PRESET_IDS)
         account = Account(
             id=secrets.token_urlsafe(12),
             username=normalized_username,
             player_name=normalized_name,
-            player_name_changed_at=None,
             avatar_preset=avatar_preset,
             avatar_token=None,
+            email=normalized_email,
+            email_verified_at=(
+                self._iso_datetime(created_at)
+                if normalized_email is not None
+                else None
+            ),
             created_at=self._iso_datetime(created_at),
         )
         self.initialize()
+        verification_error: str | None = None
         try:
             with self.engine.begin() as connection:
-                connection.execute(
-                    insert(users).values(
-                        id=account.id,
-                        username=account.username,
-                        username_key=username_key,
-                        player_name=account.player_name,
-                        password_salt=salt,
-                        password_hash=password_hash,
-                        player_name_changed_at=None,
-                        avatar_preset=avatar_preset,
-                        avatar_token=None,
-                        avatar_mime=None,
-                        avatar_data=None,
-                        created_at=created_at,
+                if normalized_email is not None and email_key is not None:
+                    owner_id = connection.execute(
+                        select(users.c.id).where(users.c.email_key == email_key)
+                    ).scalar_one_or_none()
+                    if owner_id is not None:
+                        verification_error = "此邮箱已经绑定到其他账号"
+                    else:
+                        verification_error = (
+                            self._consume_registration_email_challenge(
+                                connection,
+                                email_key=email_key,
+                                code=email_code,
+                                policy=policy,
+                                now=created_at,
+                            )
+                        )
+                if verification_error is None:
+                    connection.execute(
+                        insert(users).values(
+                            id=account.id,
+                            username=account.username,
+                            username_key=username_key,
+                            player_name=account.player_name,
+                            player_name_key=name_key,
+                            password_salt=salt,
+                            password_hash=password_hash,
+                            avatar_preset=avatar_preset,
+                            avatar_token=None,
+                            avatar_mime=None,
+                            avatar_data=None,
+                            email=normalized_email,
+                            email_key=email_key,
+                            email_verified_at=(
+                                created_at
+                                if normalized_email is not None
+                                else None
+                            ),
+                            created_at=created_at,
+                        )
                     )
-                )
-                connection.execute(
-                    insert(player_name_claims).values(
-                        name_key=name_key,
-                        account_id=account.id,
-                        claimed_at=created_at,
-                    )
-                )
         except IntegrityError as exc:
-            raise AccountError("账号名或游戏昵称已经被使用") from exc
+            message = (
+                "账号名、游戏昵称或邮箱已经被使用"
+                if normalized_email is not None
+                else "账号名或游戏昵称已经被使用"
+            )
+            raise AccountError(message) from exc
+        if verification_error is not None:
+            raise AccountError(verification_error)
         return account, self._create_session(account.id)
 
     def login(self, username: str, password: str) -> tuple[Account, str]:
@@ -222,9 +339,10 @@ class AccountStore:
                         users.c.id,
                         users.c.username,
                         users.c.player_name,
-                        users.c.player_name_changed_at,
                         users.c.avatar_preset,
                         users.c.avatar_token,
+                        users.c.email,
+                        users.c.email_verified_at,
                         users.c.password_salt,
                         users.c.password_hash,
                         users.c.created_at,
@@ -259,9 +377,10 @@ class AccountStore:
                         users.c.id,
                         users.c.username,
                         users.c.player_name,
-                        users.c.player_name_changed_at,
                         users.c.avatar_preset,
                         users.c.avatar_token,
+                        users.c.email,
+                        users.c.email_verified_at,
                         users.c.created_at,
                     )
                     .select_from(
@@ -289,9 +408,10 @@ class AccountStore:
                         users.c.id,
                         users.c.username,
                         users.c.player_name,
-                        users.c.player_name_changed_at,
                         users.c.avatar_preset,
                         users.c.avatar_token,
+                        users.c.email,
+                        users.c.email_verified_at,
                         users.c.created_at,
                     ).where(users.c.id == account_id)
                 )
@@ -303,7 +423,6 @@ class AccountStore:
     def rename_player(self, account_id: str, player_name: str) -> Account:
         normalized_name, name_key = self._normalize_player_name(player_name)
         self.initialize()
-        now = self._now()
         try:
             with self.engine.begin() as connection:
                 row = (
@@ -312,9 +431,10 @@ class AccountStore:
                             users.c.id,
                             users.c.username,
                             users.c.player_name,
-                            users.c.player_name_changed_at,
                             users.c.avatar_preset,
                             users.c.avatar_token,
+                            users.c.email,
+                            users.c.email_verified_at,
                             users.c.created_at,
                         ).where(users.c.id == account_id)
                     )
@@ -328,51 +448,85 @@ class AccountStore:
                 )[1]
                 if current_name_key == name_key:
                     return self._account_from_row(row)
-                changed_at = row["player_name_changed_at"]
-                if (
-                    changed_at is not None
-                    and changed_at + PLAYER_NAME_CHANGE_INTERVAL > now
-                ):
-                    available_at = self._iso_datetime(
-                        changed_at + PLAYER_NAME_CHANGE_INTERVAL
-                    )
-                    raise AccountError(
-                        f"每 30 天只能改名一次，下次可改名时间：{available_at}"
-                    )
-                owner_id = connection.execute(
-                    select(player_name_claims.c.account_id).where(
-                        player_name_claims.c.name_key == name_key
-                    )
-                ).scalar_one_or_none()
-                if owner_id is not None and owner_id != account_id:
-                    raise AccountError("这个游戏昵称已归其他账号所有")
                 connection.execute(
                     update(users)
                     .where(users.c.id == account_id)
                     .values(
                         player_name=normalized_name,
-                        player_name_changed_at=now,
+                        player_name_key=name_key,
                     )
                 )
-                if owner_id is None:
-                    connection.execute(
-                        insert(player_name_claims).values(
-                            name_key=name_key,
-                            account_id=account_id,
-                            claimed_at=now,
-                        )
-                    )
                 return Account(
                     id=account_id,
                     username=row["username"],
                     player_name=normalized_name,
-                    player_name_changed_at=self._iso_datetime(now),
                     avatar_preset=row["avatar_preset"],
                     avatar_token=row["avatar_token"],
+                    email=row["email"],
+                    email_verified_at=(
+                        self._iso_datetime(row["email_verified_at"])
+                        if row["email_verified_at"] is not None
+                        else None
+                    ),
                     created_at=self._iso_datetime(row["created_at"]),
                 )
         except IntegrityError as exc:
             raise AccountError("这个游戏昵称已经被使用") from exc
+
+    def migrate_username(self, account_id: str, username: str) -> Account:
+        normalized_username, username_key = self._normalize_username(
+            username,
+            registration=True,
+        )
+        self.initialize()
+        try:
+            with self.engine.begin() as connection:
+                row = (
+                    connection.execute(
+                        select(
+                            users.c.id,
+                            users.c.username,
+                            users.c.player_name,
+                            users.c.avatar_preset,
+                            users.c.avatar_token,
+                            users.c.email,
+                            users.c.email_verified_at,
+                            users.c.created_at,
+                        )
+                        .where(users.c.id == account_id)
+                        .with_for_update()
+                    )
+                    .mappings()
+                    .first()
+                )
+                if row is None:
+                    raise AccountError("账号不存在")
+                if _is_valid_account_username(row["username"]):
+                    raise AccountError("当前账号名已经符合规则，不能再次修改")
+                connection.execute(
+                    update(users)
+                    .where(users.c.id == account_id)
+                    .values(
+                        username=normalized_username,
+                        username_key=username_key,
+                    )
+                )
+                return Account(
+                    id=account_id,
+                    username=normalized_username,
+                    player_name=row["player_name"],
+                    avatar_preset=row["avatar_preset"],
+                    avatar_token=row["avatar_token"],
+                    email=row["email"],
+                    email_verified_at=(
+                        self._iso_datetime(row["email_verified_at"])
+                        if row["email_verified_at"] is not None
+                        else None
+                    ),
+                    created_at=self._iso_datetime(row["created_at"]),
+                )
+        except IntegrityError as exc:
+            raise AccountError("这个账号名已经被使用") from exc
 
     def set_avatar_preset(self, account_id: str, preset: str) -> Account:
         if preset not in AVATAR_PRESET_IDS:
@@ -454,6 +608,666 @@ class AccountStore:
                 )
             )
 
+    def begin_registration_email_verification(
+        self,
+        email: str,
+        policy: EmailPolicy,
+        *,
+        now: datetime | None = None,
+    ) -> EmailChallenge:
+        normalized_email, email_key = self._normalize_email(email)
+        self.initialize()
+        created_at = now or self._now()
+        with self.engine.begin() as connection:
+            owner_id = connection.execute(
+                select(users.c.id).where(users.c.email_key == email_key)
+            ).scalar_one_or_none()
+            if owner_id is not None:
+                raise AccountError("此邮箱已经绑定到其他账号")
+
+            connection.execute(
+                delete(registration_email_challenges).where(
+                    registration_email_challenges.c.created_at
+                    < created_at - timedelta(days=2)
+                )
+            )
+            latest_sent_at = connection.execute(
+                select(
+                    func.max(registration_email_challenges.c.created_at)
+                ).where(
+                    registration_email_challenges.c.email_key == email_key
+                )
+            ).scalar_one_or_none()
+            self._enforce_email_cooldown(
+                latest_sent_at,
+                policy=policy,
+                now=created_at,
+            )
+            self._claim_email_send_quota(
+                connection,
+                identity_scope="email",
+                identity_key=hashlib.sha256(
+                    email_key.encode("utf-8")
+                ).hexdigest(),
+                identity_label="邮箱",
+                policy=policy,
+                now=created_at,
+            )
+            connection.execute(
+                update(registration_email_challenges)
+                .where(
+                    registration_email_challenges.c.email_key == email_key,
+                    registration_email_challenges.c.consumed_at.is_(None),
+                )
+                .values(consumed_at=created_at)
+            )
+            challenge_id = secrets.token_urlsafe(18)
+            code = f"{secrets.randbelow(1_000_000):06d}"
+            salt = secrets.token_bytes(16)
+            expires_at = created_at + timedelta(
+                minutes=policy.code_ttl_minutes
+            )
+            connection.execute(
+                insert(registration_email_challenges).values(
+                    id=challenge_id,
+                    email=normalized_email,
+                    email_key=email_key,
+                    code_salt=salt,
+                    code_hash=self._email_code_hash(code, salt),
+                    expires_at=expires_at,
+                    failed_attempts=0,
+                    consumed_at=None,
+                    created_at=created_at,
+                )
+            )
+        return EmailChallenge(
+            id=challenge_id,
+            account_id=None,
+            email=normalized_email,
+            purpose=REGISTER_EMAIL_PURPOSE,
+            code=code,
+            expires_at=self._iso_datetime(expires_at),
+        )
+
+    def begin_email_binding(
+        self,
+        account_id: str,
+        email: str,
+        policy: EmailPolicy,
+        *,
+        now: datetime | None = None,
+    ) -> EmailChallenge:
+        normalized_email, email_key = self._normalize_email(email)
+        self.initialize()
+        created_at = now or self._now()
+        with self.engine.begin() as connection:
+            row = connection.execute(
+                select(users.c.id, users.c.email_key).where(
+                    users.c.id == account_id
+                )
+            ).mappings().first()
+            if row is None:
+                raise AccountError("账号不存在")
+            if row["email_key"] == email_key:
+                raise AccountError("此邮箱已经绑定到当前账号")
+            owner_id = connection.execute(
+                select(users.c.id).where(users.c.email_key == email_key)
+            ).scalar_one_or_none()
+            if owner_id is not None and owner_id != account_id:
+                raise AccountError("此邮箱已经绑定到其他账号")
+            return self._create_email_challenge(
+                connection,
+                account_id=account_id,
+                email=normalized_email,
+                email_key=email_key,
+                purpose=BIND_EMAIL_PURPOSE,
+                policy=policy,
+                now=created_at,
+            )
+
+    def begin_email_unbinding(
+        self,
+        account_id: str,
+        policy: EmailPolicy,
+        *,
+        now: datetime | None = None,
+    ) -> EmailChallenge:
+        self.initialize()
+        created_at = now or self._now()
+        with self.engine.begin() as connection:
+            row = connection.execute(
+                select(users.c.email, users.c.email_key).where(
+                    users.c.id == account_id
+                )
+            ).mappings().first()
+            if row is None:
+                raise AccountError("账号不存在")
+            if not row["email"] or not row["email_key"]:
+                raise AccountError("当前账号尚未绑定邮箱")
+            return self._create_email_challenge(
+                connection,
+                account_id=account_id,
+                email=row["email"],
+                email_key=row["email_key"],
+                purpose=UNBIND_EMAIL_PURPOSE,
+                policy=policy,
+                now=created_at,
+            )
+
+    def begin_password_reset(
+        self,
+        identifier: str,
+        policy: EmailPolicy,
+        *,
+        now: datetime | None = None,
+    ) -> EmailChallenge | None:
+        self.initialize()
+        created_at = now or self._now()
+        with self.engine.begin() as connection:
+            row = self._account_email_for_identifier(connection, identifier)
+            if row is None or not row["email"] or not row["email_key"]:
+                return None
+            return self._create_email_challenge(
+                connection,
+                account_id=row["id"],
+                email=row["email"],
+                email_key=row["email_key"],
+                purpose=RESET_PASSWORD_PURPOSE,
+                policy=policy,
+                now=created_at,
+            )
+
+    def cancel_email_challenge(self, challenge_id: str) -> None:
+        if not challenge_id:
+            return
+        self.initialize()
+        with self.engine.begin() as connection:
+            connection.execute(
+                delete(email_verification_challenges).where(
+                    email_verification_challenges.c.id == challenge_id
+                )
+            )
+            connection.execute(
+                delete(registration_email_challenges).where(
+                    registration_email_challenges.c.id == challenge_id
+                )
+            )
+
+    def verify_and_bind_email(
+        self,
+        account_id: str,
+        email: str,
+        code: str,
+        policy: EmailPolicy,
+        *,
+        now: datetime | None = None,
+    ) -> Account:
+        normalized_email, email_key = self._normalize_email(email)
+        self._validate_email_code(code)
+        self.initialize()
+        verified_at = now or self._now()
+        verification_error: str | None = None
+        updated_row: Mapping[str, Any] | None = None
+        try:
+            with self.engine.begin() as connection:
+                verification_error = self._consume_email_challenge(
+                    connection,
+                    account_id=account_id,
+                    purpose=BIND_EMAIL_PURPOSE,
+                    email_key=email_key,
+                    code=code,
+                    policy=policy,
+                    now=verified_at,
+                )
+                if verification_error is None:
+                    owner_id = connection.execute(
+                        select(users.c.id).where(
+                            users.c.email_key == email_key,
+                            users.c.id != account_id,
+                        )
+                    ).scalar_one_or_none()
+                    if owner_id is not None:
+                        verification_error = "此邮箱已经绑定到其他账号"
+                    else:
+                        result = connection.execute(
+                            update(users)
+                            .where(users.c.id == account_id)
+                            .values(
+                                email=normalized_email,
+                                email_key=email_key,
+                                email_verified_at=verified_at,
+                            )
+                        )
+                        if result.rowcount == 0:
+                            verification_error = "账号不存在"
+                        else:
+                            updated_row = self._select_account_row(
+                                connection, account_id
+                            )
+        except IntegrityError as error:
+            raise AccountError("此邮箱已经绑定到其他账号") from error
+        if verification_error is not None:
+            raise AccountError(verification_error)
+        if updated_row is None:
+            raise AccountError("账号不存在")
+        return self._account_from_row(updated_row)
+
+    def verify_and_unbind_email(
+        self,
+        account_id: str,
+        code: str,
+        policy: EmailPolicy,
+        *,
+        now: datetime | None = None,
+    ) -> Account:
+        self._validate_email_code(code)
+        self.initialize()
+        verified_at = now or self._now()
+        verification_error: str | None = None
+        updated_row: Mapping[str, Any] | None = None
+        with self.engine.begin() as connection:
+            row = connection.execute(
+                select(users.c.email_key).where(users.c.id == account_id)
+            ).mappings().first()
+            if row is None:
+                verification_error = "账号不存在"
+            elif not row["email_key"]:
+                verification_error = "当前账号尚未绑定邮箱"
+            else:
+                verification_error = self._consume_email_challenge(
+                    connection,
+                    account_id=account_id,
+                    purpose=UNBIND_EMAIL_PURPOSE,
+                    email_key=row["email_key"],
+                    code=code,
+                    policy=policy,
+                    now=verified_at,
+                )
+                if verification_error is None:
+                    connection.execute(
+                        update(users)
+                        .where(users.c.id == account_id)
+                        .values(
+                            email=None,
+                            email_key=None,
+                            email_verified_at=None,
+                        )
+                    )
+                    connection.execute(
+                        update(email_verification_challenges)
+                        .where(
+                            email_verification_challenges.c.account_id
+                            == account_id,
+                            email_verification_challenges.c.consumed_at.is_(
+                                None
+                            ),
+                        )
+                        .values(consumed_at=verified_at)
+                    )
+                    updated_row = self._select_account_row(
+                        connection, account_id
+                    )
+        if verification_error is not None:
+            raise AccountError(verification_error)
+        if updated_row is None:
+            raise AccountError("账号不存在")
+        return self._account_from_row(updated_row)
+
+    def reset_password_with_code(
+        self,
+        identifier: str,
+        code: str,
+        new_password: str,
+        policy: EmailPolicy,
+        *,
+        now: datetime | None = None,
+    ) -> str:
+        self._validate_email_code(code)
+        self._validate_password(new_password)
+        self.initialize()
+        reset_at = now or self._now()
+        verification_error: str | None = None
+        account_id: str | None = None
+        with self.engine.begin() as connection:
+            row = self._account_email_for_identifier(connection, identifier)
+            if row is None or not row["email_key"]:
+                verification_error = "验证码无效或已过期"
+            else:
+                verification_error = self._consume_email_challenge(
+                    connection,
+                    account_id=row["id"],
+                    purpose=RESET_PASSWORD_PURPOSE,
+                    email_key=row["email_key"],
+                    code=code,
+                    policy=policy,
+                    now=reset_at,
+                )
+                if verification_error is None:
+                    account_id = row["id"]
+                    salt = secrets.token_bytes(16)
+                    connection.execute(
+                        update(users)
+                        .where(users.c.id == row["id"])
+                        .values(
+                            password_salt=salt,
+                            password_hash=self._password_hash(
+                                new_password, salt
+                            ),
+                        )
+                    )
+                    connection.execute(
+                        delete(account_sessions).where(
+                            account_sessions.c.account_id == row["id"]
+                        )
+                    )
+        if verification_error is not None:
+            raise AccountError(verification_error)
+        if account_id is None:
+            raise AccountError("验证码无效或已过期")
+        return account_id
+
+    def _create_email_challenge(
+        self,
+        connection,
+        *,
+        account_id: str,
+        email: str,
+        email_key: str,
+        purpose: str,
+        policy: EmailPolicy,
+        now: datetime,
+    ) -> EmailChallenge:
+        connection.execute(
+            delete(email_verification_challenges).where(
+                email_verification_challenges.c.created_at
+                < now - timedelta(days=2)
+            )
+        )
+        latest_sent_at = connection.execute(
+            select(func.max(email_verification_challenges.c.created_at)).where(
+                email_verification_challenges.c.account_id == account_id
+            )
+        ).scalar_one_or_none()
+        self._enforce_email_cooldown(
+            latest_sent_at,
+            policy=policy,
+            now=now,
+        )
+        self._claim_email_send_quota(
+            connection,
+            identity_scope="account",
+            identity_key=account_id,
+            identity_label="账号",
+            policy=policy,
+            now=now,
+        )
+        connection.execute(
+            update(email_verification_challenges)
+            .where(
+                email_verification_challenges.c.account_id == account_id,
+                email_verification_challenges.c.purpose == purpose,
+                email_verification_challenges.c.consumed_at.is_(None),
+            )
+            .values(consumed_at=now)
+        )
+        challenge_id = secrets.token_urlsafe(18)
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        salt = secrets.token_bytes(16)
+        expires_at = now + timedelta(minutes=policy.code_ttl_minutes)
+        connection.execute(
+            insert(email_verification_challenges).values(
+                id=challenge_id,
+                account_id=account_id,
+                purpose=purpose,
+                email=email,
+                email_key=email_key,
+                code_salt=salt,
+                code_hash=self._email_code_hash(code, salt),
+                expires_at=expires_at,
+                failed_attempts=0,
+                consumed_at=None,
+                created_at=now,
+            )
+        )
+        return EmailChallenge(
+            id=challenge_id,
+            account_id=account_id,
+            email=email,
+            purpose=purpose,
+            code=code,
+            expires_at=self._iso_datetime(expires_at),
+        )
+
+    @staticmethod
+    def _enforce_email_cooldown(
+        latest_sent_at: datetime | None,
+        *,
+        policy: EmailPolicy,
+        now: datetime,
+    ) -> None:
+        if latest_sent_at is None:
+            return
+        next_send_at = latest_sent_at + timedelta(
+            seconds=policy.cooldown_seconds
+        )
+        if next_send_at <= now:
+            return
+        remaining = max(
+            1,
+            int((next_send_at - now).total_seconds()) + 1,
+        )
+        raise AccountError(f"请等待 {remaining} 秒后再发送验证码")
+
+    def _claim_email_send_quota(
+        self,
+        connection,
+        *,
+        identity_scope: str,
+        identity_key: str,
+        identity_label: str,
+        policy: EmailPolicy,
+        now: datetime,
+    ) -> None:
+        quota_day = self._email_quota_day(now, policy.timezone_name)
+        scopes = (
+            ("server", "all", policy.server_daily_limit),
+            (
+                identity_scope,
+                identity_key,
+                policy.account_daily_limit,
+            ),
+        )
+        for scope, scope_key, limit in scopes:
+            values = {
+                "scope": scope,
+                "scope_key": scope_key,
+                "quota_day": quota_day,
+                "send_count": 0,
+                "updated_at": now,
+            }
+            if connection.dialect.name == "mysql":
+                statement = mysql_insert(email_send_quotas).values(**values)
+                connection.execute(
+                    statement.on_duplicate_key_update(
+                        updated_at=now
+                    )
+                )
+            elif connection.dialect.name == "sqlite":
+                connection.execute(
+                    sqlite_insert(email_send_quotas)
+                    .values(**values)
+                    .on_conflict_do_nothing(
+                        index_elements=["scope", "scope_key", "quota_day"]
+                    )
+                )
+            else:
+                existing = connection.execute(
+                    select(email_send_quotas.c.scope).where(
+                        email_send_quotas.c.scope == scope,
+                        email_send_quotas.c.scope_key == scope_key,
+                        email_send_quotas.c.quota_day == quota_day,
+                    )
+                ).first()
+                if existing is None:
+                    connection.execute(insert(email_send_quotas).values(**values))
+
+            result = connection.execute(
+                update(email_send_quotas)
+                .where(
+                    email_send_quotas.c.scope == scope,
+                    email_send_quotas.c.scope_key == scope_key,
+                    email_send_quotas.c.quota_day == quota_day,
+                    email_send_quotas.c.send_count < limit,
+                )
+                .values(
+                    send_count=email_send_quotas.c.send_count + 1,
+                    updated_at=now,
+                )
+            )
+            if result.rowcount != 1:
+                if scope == identity_scope:
+                    raise AccountError(
+                        f"每个{identity_label}每天最多发送 "
+                        f"{limit} 封验证码邮件"
+                    )
+                raise AccountError(
+                    "今日验证码邮件发送额度已用完，请明天再试"
+                )
+
+    def _consume_email_challenge(
+        self,
+        connection,
+        *,
+        account_id: str,
+        purpose: str,
+        email_key: str,
+        code: str,
+        policy: EmailPolicy,
+        now: datetime,
+    ) -> str | None:
+        return self._consume_challenge(
+            connection,
+            challenge_table=email_verification_challenges,
+            conditions=(
+                email_verification_challenges.c.account_id == account_id,
+                email_verification_challenges.c.purpose == purpose,
+                email_verification_challenges.c.email_key == email_key,
+            ),
+            code=code,
+            policy=policy,
+            now=now,
+        )
+
+    def _consume_registration_email_challenge(
+        self,
+        connection,
+        *,
+        email_key: str,
+        code: str,
+        policy: EmailPolicy,
+        now: datetime,
+    ) -> str | None:
+        return self._consume_challenge(
+            connection,
+            challenge_table=registration_email_challenges,
+            conditions=(
+                registration_email_challenges.c.email_key == email_key,
+            ),
+            code=code,
+            policy=policy,
+            now=now,
+        )
+
+    def _consume_challenge(
+        self,
+        connection,
+        *,
+        challenge_table,
+        conditions: tuple,
+        code: str,
+        policy: EmailPolicy,
+        now: datetime,
+    ) -> str | None:
+        row = connection.execute(
+            select(
+                challenge_table.c.id,
+                challenge_table.c.code_salt,
+                challenge_table.c.code_hash,
+                challenge_table.c.expires_at,
+                challenge_table.c.failed_attempts,
+            )
+            .where(
+                *conditions,
+                challenge_table.c.consumed_at.is_(None),
+            )
+            .order_by(challenge_table.c.created_at.desc())
+            .limit(1)
+            .with_for_update()
+        ).mappings().first()
+        if row is None or row["expires_at"] <= now:
+            return "验证码无效或已过期"
+        if row["failed_attempts"] >= policy.max_code_attempts:
+            return "验证码尝试次数过多，请重新获取"
+        candidate_hash = self._email_code_hash(code, row["code_salt"])
+        if not secrets.compare_digest(candidate_hash, row["code_hash"]):
+            failed_attempts = row["failed_attempts"] + 1
+            values: dict[str, Any] = {"failed_attempts": failed_attempts}
+            if failed_attempts >= policy.max_code_attempts:
+                values["consumed_at"] = now
+            connection.execute(
+                update(challenge_table)
+                .where(challenge_table.c.id == row["id"])
+                .values(**values)
+            )
+            if failed_attempts >= policy.max_code_attempts:
+                return "验证码尝试次数过多，请重新获取"
+            return "验证码不正确"
+        connection.execute(
+            update(challenge_table)
+            .where(challenge_table.c.id == row["id"])
+            .values(consumed_at=now)
+        )
+        return None
+
+    @staticmethod
+    def _select_account_row(connection, account_id: str):
+        return connection.execute(
+            select(
+                users.c.id,
+                users.c.username,
+                users.c.player_name,
+                users.c.avatar_preset,
+                users.c.avatar_token,
+                users.c.email,
+                users.c.email_verified_at,
+                users.c.created_at,
+            ).where(users.c.id == account_id)
+        ).mappings().first()
+
+    def _account_email_for_identifier(self, connection, identifier: str):
+        normalized = identifier.strip()
+        if not normalized or len(normalized) > EMAIL_MAX_LENGTH:
+            return None
+        conditions = []
+        if len(normalized) <= USERNAME_MAX_LENGTH:
+            conditions.append(users.c.username_key == normalized.casefold())
+        if "@" in normalized:
+            try:
+                _, email_key = self._normalize_email(normalized)
+            except AccountError:
+                email_key = ""
+            if email_key:
+                conditions.append(users.c.email_key == email_key)
+        if not conditions:
+            return None
+        return connection.execute(
+            select(
+                users.c.id,
+                users.c.email,
+                users.c.email_key,
+            ).where(or_(*conditions))
+        ).mappings().first()
+
     def session_is_active(self, account_id: str, token_hash: str) -> bool:
         if not account_id or not token_hash:
             return False
@@ -467,93 +1281,6 @@ class AccountStore:
                     account_sessions.c.expires_at > now,
                 )
             ).first() is not None
-
-    def record_match(self, room: Room) -> bool:
-        if (
-            room.game_id is None
-            or room.game_started_at is None
-            or room.winner is None
-            or room.win_reason is None
-        ):
-            return False
-        human_players = [player for player in room.players if not player.is_bot]
-        account_ids = [
-            player.account_id
-            for player in human_players
-            if player.account_id is not None
-        ]
-        if not account_ids:
-            return False
-        ranked = (
-            len(human_players) == len(room.players)
-            and len(account_ids) == len(human_players)
-            and len(set(account_ids)) == len(account_ids)
-        )
-        assassination_target_id = (
-            room.dissenting_assassination_target_id
-            or room.assassin_target_id
-        )
-        assassination_target = (
-            room.player(assassination_target_id)
-            if assassination_target_id is not None
-            else None
-        )
-        assassination_hit = (
-            assassination_target.role == Role.MERLIN
-            if assassination_target is not None
-            else None
-        )
-        ended_at = self._now()
-        started_at = self._parse_datetime(room.game_started_at)
-        details = self._match_details(room)
-        self.initialize()
-        try:
-            with self.engine.begin() as connection:
-                existing = connection.execute(
-                    select(matches.c.id).where(matches.c.id == room.game_id)
-                ).scalar_one_or_none()
-                if existing is not None:
-                    return False
-                connection.execute(
-                    insert(matches).values(
-                        id=room.game_id,
-                        game_key=GAME_KEY,
-                        room_code=room.code,
-                        mode=room.settings.mode.value,
-                        player_count=len(room.players),
-                        winner=room.winner.value,
-                        reason=room.win_reason,
-                        ranked=ranked,
-                        assassination_hit=assassination_hit,
-                        ending_route=room.ending_route,
-                        recruitment_hit=room.dagger_hit,
-                        started_at=started_at,
-                        ended_at=ended_at,
-                        details_json=details,
-                    )
-                )
-                player_rows = [
-                    {
-                        "match_id": room.game_id,
-                        "account_id": player.account_id,
-                        "player_name": player.name,
-                        "seat": player.seat,
-                        "role": player.role.value,
-                        "alignment": player.alignment.value,
-                        "won": player.alignment == room.winner,
-                        "outcome": (
-                            "win" if player.alignment == room.winner else "loss"
-                        ),
-                        "is_host": player.id == room.host_id,
-                    }
-                    for player in human_players
-                    if player.account_id is not None
-                ]
-                if player_rows:
-                    connection.execute(insert(match_players), player_rows)
-        except IntegrityError:
-            return False
-        return True
 
     def record_game_match(
         self,
@@ -569,14 +1296,12 @@ class AccountStore:
         details: dict[str, Any],
         players: list[dict[str, Any]],
         ranked: bool = True,
+        participant_count: int | None = None,
     ) -> bool:
         if (
             not players
             or len(game_key) > 32
-            or (
-                game_key not in GAME_NAMES
-                and not game_key.startswith("plugin-")
-            )
+            or game_key not in GAME_NAMES
         ):
             return False
         self.initialize()
@@ -614,7 +1339,7 @@ class AccountStore:
                         game_key=game_key,
                         room_code=room_code,
                         mode=self._match_mode(game_key, details),
-                        player_count=len(players),
+                        player_count=participant_count or len(players),
                         winner=winner,
                         reason=reason,
                         ranked=ranked,
@@ -643,7 +1368,9 @@ class AccountStore:
                                 won=bool(player["won"]),
                             ),
                             "is_host": player["isHost"],
-                            "score_ms": player.get("scoreMs"),
+                            "score_value": player.get(
+                                "scoreValue", player.get("scoreMs")
+                            ),
                         }
                         for player in players
                     ],
@@ -658,6 +1385,7 @@ class AccountStore:
         *,
         game_key: str | None = None,
         game_mode: str | None = None,
+        game_variant: str | None = None,
         limit: int = 50,
     ) -> list[dict]:
         self.initialize()
@@ -679,7 +1407,7 @@ class AccountStore:
                 match_players.c.alignment,
                 match_players.c.won,
                 match_players.c.outcome,
-                match_players.c.score_ms,
+                match_players.c.score_value,
                 matches.c.details_json,
             )
             .select_from(
@@ -695,6 +1423,9 @@ class AccountStore:
             statement = statement.where(matches.c.game_key == game_key)
         if game_mode is not None:
             statement = statement.where(matches.c.mode == game_mode)
+        statement = self._filter_game_variant(
+            statement, game_key, game_variant
+        )
         with self.engine.connect() as connection:
             rows = connection.execute(statement).mappings().all()
         return [self._history_row(row) for row in rows]
@@ -705,14 +1436,15 @@ class AccountStore:
         *,
         game_key: str | None = None,
         game_mode: str | None = None,
+        game_variant: str | None = None,
     ) -> dict[str, int | float | None]:
         self.initialize()
-        if game_key in TIME_TRIAL_GAMES:
+        if _game_score_kind(game_key) == "time_trial":
             statement = (
                 select(
                     func.count().label("games"),
-                    func.min(match_players.c.score_ms).label("best_ms"),
-                    func.avg(match_players.c.score_ms).label("average_ms"),
+                    func.min(match_players.c.score_value).label("best_ms"),
+                    func.avg(match_players.c.score_value).label("average_ms"),
                 )
                 .select_from(
                     match_players.join(
@@ -722,11 +1454,14 @@ class AccountStore:
                 .where(
                     match_players.c.account_id == account_id,
                     matches.c.game_key == game_key,
-                    match_players.c.score_ms.is_not(None),
+                    match_players.c.score_value.is_not(None),
                 )
             )
             if game_mode is not None:
                 statement = statement.where(matches.c.mode == game_mode)
+            statement = self._filter_game_variant(
+                statement, game_key, game_variant
+            )
             with self.engine.connect() as connection:
                 row = connection.execute(statement).mappings().one()
             return {
@@ -747,6 +1482,51 @@ class AccountStore:
                 "averageMs": (
                     round(float(row["average_ms"]))
                     if row["average_ms"] is not None
+                    else None
+                ),
+            }
+        if _game_score_kind(game_key) == "high_score":
+            statement = (
+                select(
+                    func.count().label("games"),
+                    func.max(match_players.c.score_value).label("best_score"),
+                    func.avg(match_players.c.score_value).label("average_score"),
+                )
+                .select_from(
+                    match_players.join(
+                        matches, matches.c.id == match_players.c.match_id
+                    )
+                )
+                .where(
+                    match_players.c.account_id == account_id,
+                    matches.c.game_key == game_key,
+                    match_players.c.score_value.is_not(None),
+                )
+            )
+            if game_mode is not None:
+                statement = statement.where(matches.c.mode == game_mode)
+            with self.engine.connect() as connection:
+                row = connection.execute(statement).mappings().one()
+            return {
+                "games": int(row["games"]),
+                "wins": 0,
+                "draws": 0,
+                "losses": 0,
+                "winRate": 0,
+                "goodGames": 0,
+                "goodWins": 0,
+                "evilGames": 0,
+                "evilWins": 0,
+                "bestMs": None,
+                "averageMs": None,
+                "bestScore": (
+                    int(row["best_score"])
+                    if row["best_score"] is not None
+                    else None
+                ),
+                "averageScore": (
+                    round(float(row["average_score"]))
+                    if row["average_score"] is not None
                     else None
                 ),
             }
@@ -861,9 +1641,12 @@ class AccountStore:
         if game_key is not None:
             statement = statement.where(matches.c.game_key == game_key)
         else:
-            statement = statement.where(matches.c.game_key.not_in(TIME_TRIAL_GAMES))
+            statement = statement.where(matches.c.game_key.not_in(SCORED_GAME_KEYS))
         if game_mode is not None:
             statement = statement.where(matches.c.mode == game_mode)
+        statement = self._filter_game_variant(
+            statement, game_key, game_variant
+        )
         with self.engine.connect() as connection:
             row = connection.execute(statement).mappings().one()
         game_count = int(row["games"])
@@ -894,13 +1677,14 @@ class AccountStore:
         *,
         game_key: str,
         game_mode: str | None = None,
+        game_variant: str | None = None,
         limit: int = 50,
     ) -> list[dict]:
         self.initialize()
-        if game_key in TIME_TRIAL_GAMES:
+        if _game_score_kind(game_key) == "time_trial":
             attempt_count = func.count().label("games")
-            best_ms = func.min(match_players.c.score_ms).label("best_ms")
-            average_ms = func.avg(match_players.c.score_ms).label("average_ms")
+            best_ms = func.min(match_players.c.score_value).label("best_ms")
+            average_ms = func.avg(match_players.c.score_value).label("average_ms")
             statement = (
                 select(
                     users.c.id,
@@ -919,7 +1703,7 @@ class AccountStore:
                 .where(
                     matches.c.game_key == game_key,
                     matches.c.ranked.is_(True),
-                    match_players.c.score_ms.is_not(None),
+                    match_players.c.score_value.is_not(None),
                 )
                 .group_by(
                     users.c.id,
@@ -931,6 +1715,67 @@ class AccountStore:
                 .order_by(
                     best_ms.asc(),
                     average_ms.asc(),
+                    attempt_count.desc(),
+                    users.c.created_at.asc(),
+                )
+                .limit(min(max(limit, 1), 100))
+            )
+            if game_mode is not None:
+                statement = statement.where(matches.c.mode == game_mode)
+            statement = self._filter_game_variant(
+                statement, game_key, game_variant
+            )
+            with self.engine.connect() as connection:
+                rows = connection.execute(statement).mappings().all()
+            return [
+                {
+                    "rank": index,
+                    "accountId": row["id"],
+                    "playerName": row["player_name"],
+                    "avatarUrl": self._avatar_url_from_row(row),
+                    "games": int(row["games"]),
+                    "wins": 0,
+                    "draws": 0,
+                    "winRate": 0,
+                    "bestMs": int(row["best_ms"]),
+                    "averageMs": round(float(row["average_ms"])),
+                }
+                for index, row in enumerate(rows, start=1)
+            ]
+        if _game_score_kind(game_key) == "high_score":
+            attempt_count = func.count().label("games")
+            best_score = func.max(match_players.c.score_value).label("best_score")
+            average_score = func.avg(match_players.c.score_value).label("average_score")
+            statement = (
+                select(
+                    users.c.id,
+                    users.c.player_name,
+                    users.c.avatar_preset,
+                    users.c.avatar_token,
+                    attempt_count,
+                    best_score,
+                    average_score,
+                )
+                .select_from(
+                    match_players.join(
+                        matches, matches.c.id == match_players.c.match_id
+                    ).join(users, users.c.id == match_players.c.account_id)
+                )
+                .where(
+                    matches.c.game_key == game_key,
+                    matches.c.ranked.is_(True),
+                    match_players.c.score_value.is_not(None),
+                )
+                .group_by(
+                    users.c.id,
+                    users.c.player_name,
+                    users.c.avatar_preset,
+                    users.c.avatar_token,
+                    users.c.created_at,
+                )
+                .order_by(
+                    best_score.desc(),
+                    average_score.desc(),
                     attempt_count.desc(),
                     users.c.created_at.asc(),
                 )
@@ -950,8 +1795,8 @@ class AccountStore:
                     "wins": 0,
                     "draws": 0,
                     "winRate": 0,
-                    "bestMs": int(row["best_ms"]),
-                    "averageMs": round(float(row["average_ms"])),
+                    "bestScore": int(row["best_score"]),
+                    "averageScore": round(float(row["average_score"])),
                 }
                 for index, row in enumerate(rows, start=1)
             ]
@@ -996,6 +1841,9 @@ class AccountStore:
         statement = statement.where(matches.c.game_key == game_key)
         if game_mode is not None:
             statement = statement.where(matches.c.mode == game_mode)
+        statement = self._filter_game_variant(
+            statement, game_key, game_variant
+        )
         with self.engine.connect() as connection:
             rows = connection.execute(statement).mappings().all()
         return [
@@ -1012,65 +1860,40 @@ class AccountStore:
             for index, row in enumerate(rows, start=1)
         ]
 
-    def avalon_role_skin_progress(self, account_id: str) -> dict[str, Any]:
-        """Return server-authoritative, ranked Avalon wins by skin role family."""
-        self.initialize()
-        with self.engine.connect() as connection:
-            created_at = connection.execute(
-                select(users.c.created_at).where(users.c.id == account_id)
-            ).scalar_one_or_none()
-            if created_at is None:
-                raise AccountError("账号不存在")
-            rows = connection.execute(
-                select(
-                    match_players.c.role,
-                    func.count().label("wins"),
-                )
-                .select_from(
-                    match_players.join(
-                        matches, matches.c.id == match_players.c.match_id
-                    )
-                )
-                .where(
-                    match_players.c.account_id == account_id,
-                    matches.c.game_key == GAME_KEY,
-                    matches.c.ranked.is_(True),
-                    match_players.c.won.is_(True),
-                )
-                .group_by(match_players.c.role)
-            ).mappings().all()
-
-        legacy_all_unlocked = (
-            created_at <= AVALON_ROLE_SKIN_PROGRESSION_START
+    @staticmethod
+    def _filter_game_variant(
+        statement,
+        game_key: str | None,
+        game_variant: str | None,
+    ):
+        if game_variant is None:
+            return statement
+        definition = (
+            game_registration(game_key)
+            if game_key is not None
+            else None
         )
-        wins = {role: 0 for role in AVALON_ROLE_SKIN_ROLES}
-        for row in rows:
-            role = str(row["role"])
-            if role == "dissenting_courtier":
-                role_family = "loyal_servant"
-            elif role == "shadow_merlin":
-                role_family = "merlin"
-            else:
-                role_family = role
-            if role_family in wins:
-                wins[role_family] += int(row["wins"])
+        if definition is None:
+            raise AccountError("这个游戏不支持战绩统计分组")
+        try:
+            selector = definition.records.variant_selector(game_variant)
+        except GameRecordQueryError as error:
+            raise AccountError(str(error)) from error
 
-        return {
-            "legacyAllUnlocked": legacy_all_unlocked,
-            "rankedOnly": True,
-            "upgradeWinsRequired": AVALON_ROLE_SKIN_UPGRADE_WINS,
-            "ultimateWinsRequired": AVALON_ROLE_SKIN_ULTIMATE_WINS,
-            "roles": {
-                role: {
-                    "wins": role_wins,
-                    "upgradeUnlocked": legacy_all_unlocked
-                    or role_wins >= AVALON_ROLE_SKIN_UPGRADE_WINS,
-                    "ultimateUnlocked": legacy_all_unlocked
-                    or role_wins >= AVALON_ROLE_SKIN_ULTIMATE_WINS,
-                }
-                for role, role_wins in wins.items()
-            },
-        }
+        detail_value = matches.c.details_json[selector.details_key]
+        if isinstance(selector.value, bool):
+            expression = detail_value.as_boolean()
+            if selector.include_missing:
+                return statement.where(expression.is_not(not selector.value))
+            return statement.where(expression.is_(selector.value))
+        if isinstance(selector.value, int):
+            expression = detail_value.as_integer()
+        else:
+            expression = detail_value.as_string()
+        criterion = expression == selector.value
+        if selector.include_missing:
+            criterion = or_(criterion, expression.is_(None))
+        return statement.where(criterion)
 
     def match_for_account(
         self, match_id: str, account_id: str
@@ -1179,6 +2002,7 @@ class AccountStore:
         details = row.get("details_json")
         if isinstance(details, str):
             details = json.loads(details)
+        score_kind = _game_score_kind(row["game_key"])
         return {
             "id": row["id"],
             "gameKey": row["game_key"],
@@ -1200,8 +2024,15 @@ class AccountStore:
             "won": bool(row["won"]),
             "outcome": row["outcome"],
             "scoreMs": (
-                int(row["score_ms"])
-                if row["score_ms"] is not None
+                int(row["score_value"])
+                if row["score_value"] is not None
+                and score_kind == "time_trial"
+                else None
+            ),
+            "scoreValue": (
+                int(row["score_value"])
+                if row["score_value"] is not None
+                and score_kind == "high_score"
                 else None
             ),
             "gameMode": row["mode"],
@@ -1209,130 +2040,20 @@ class AccountStore:
 
     @staticmethod
     def _game_outcome(*, game_key: str, winner: str, won: bool) -> str:
-        if game_key in TIME_TRIAL_GAMES and won:
+        if _game_score_kind(game_key) != "outcome" and won:
             return "completed"
         if winner == "draw":
             return "draw"
         return "win" if won else "loss"
 
     @staticmethod
-    def _match_details(room: Room) -> dict:
-        return {
-            "mode": room.settings.mode.value,
-            "shadowMerlinEnabled": room.settings.shadow_merlin_enabled,
-            "players": [
-                {
-                    "id": player.id,
-                    "name": player.name,
-                    "seat": player.seat,
-                    "isBot": player.is_bot,
-                    "role": player.role.value,
-                    "alignment": player.alignment.value,
-                    "initialAlignment": ROLE_ALIGNMENT[player.role].value,
-                    "finalAlignment": player.alignment.value,
-                    "transformed": (
-                        player.id == room.transformed_player_id
-                    ),
-                    "shadowMerlinTransformed": (
-                        player.role == Role.SHADOW_MERLIN
-                        and room.shadow_merlin_transformed
-                    ),
-                }
-                for player in room.players
-            ],
-            "missions": [
-                {
-                    "number": mission.number,
-                    "teamIds": mission.team_ids,
-                    "success": mission.success,
-                    "failCount": mission.fail_count,
-                    "failedByRejections": getattr(
-                        mission, "failed_by_rejections", False
-                    ),
-                }
-                for mission in room.mission_history
-            ],
-            "proposals": [
-                {
-                    "missionNumber": proposal.mission_number,
-                    "attempt": proposal.attempt,
-                    "leaderId": proposal.leader_id,
-                    "teamIds": proposal.team_ids,
-                    "votes": proposal.votes,
-                    "accepted": proposal.accepted,
-                }
-                for proposal in room.proposal_history
-            ],
-            "ladyChecks": [
-                {
-                    "inspectorId": check.inspector_id,
-                    "targetId": check.target_id,
-                    "alignment": check.alignment.value,
-                    "missionNumber": check.mission_number,
-                }
-                for check in room.lady_checks
-            ],
-            "assassinTargetId": room.assassin_target_id,
-            "assassinationWasEarly": room.assassination_was_early,
-            "courtUndercurrent": {
-                "daggerCandidateIds": list(room.dagger_candidate_ids),
-                "daggerTargetId": room.dagger_target_id,
-                "daggerHit": room.dagger_hit,
-                "transformedPlayerId": room.transformed_player_id,
-                "eligibleTargetIds": (
-                    [
-                        player.id
-                        for player in room.players
-                        if player.id != room.transformed_player_id
-                        and player.role
-                        not in {
-                            Role.ASSASSIN,
-                            Role.MORGANA,
-                            Role.MORDRED,
-                            Role.MINION,
-                        }
-                    ]
-                    if room.transformed_player_id is not None
-                    else []
-                ),
-                "assassinationTargetId": (
-                    room.dissenting_assassination_target_id
-                ),
-            },
-            "shadowMerlin": {
-                "enabled": room.settings.shadow_merlin_enabled,
-                "transformed": room.shadow_merlin_transformed,
-                "councilTriggered": room.exile_council_triggered,
-                "councilOpened": room.exile_council_opened,
-                "openVotes": dict(room.exile_council_open_votes),
-                "targetVotes": dict(room.exile_council_target_votes),
-                "assassinationDecisions": dict(
-                    room.exile_council_assassination_decisions
-                ),
-                "assassinationChosen": (
-                    room.exile_council_assassination_chosen
-                ),
-                "assassinationTargets": dict(
-                    room.exile_council_assassination_targets
-                ),
-                "assassinationTargetId": (
-                    room.exile_council_assassination_target_id
-                ),
-                "exileTargetId": room.exile_council_exile_target_id,
-                "exileSuccess": room.exile_council_exile_success,
-            },
-            "endingRoute": room.ending_route,
-        }
-
-    @staticmethod
     def _match_mode(game_key: str, details: dict[str, Any]) -> str:
-        if game_key == "minesweeper":
-            state = details.get("state")
-            if isinstance(state, dict):
-                difficulty = state.get("difficulty")
-                if isinstance(difficulty, str) and difficulty:
-                    return difficulty
-        return "standard"
+        definition = game_registration(game_key)
+        return (
+            definition.records.match_mode(details)
+            if definition
+            else "standard"
+        )
 
     @classmethod
     def _account_from_row(cls, row: Mapping[str, Any]) -> Account:
@@ -1340,13 +2061,14 @@ class AccountStore:
             id=row["id"],
             username=row["username"],
             player_name=row["player_name"],
-            player_name_changed_at=(
-                cls._iso_datetime(row["player_name_changed_at"])
-                if row["player_name_changed_at"] is not None
-                else None
-            ),
             avatar_preset=row["avatar_preset"],
             avatar_token=row["avatar_token"],
+            email=row.get("email"),
+            email_verified_at=(
+                cls._iso_datetime(row["email_verified_at"])
+                if row.get("email_verified_at") is not None
+                else None
+            ),
             created_at=cls._iso_datetime(row["created_at"]),
         )
 
@@ -1358,10 +2080,17 @@ class AccountStore:
         return f"/avatars/{row['avatar_preset']}.webp"
 
     @staticmethod
-    def _normalize_username(username: str) -> tuple[str, str]:
+    def _normalize_username(
+        username: str,
+        *,
+        registration: bool = False,
+    ) -> tuple[str, str]:
         normalized = username.strip()
         if not USERNAME_MIN_LENGTH <= len(normalized) <= USERNAME_MAX_LENGTH:
             raise AccountError("账号名需要 2–50 个字符")
+        if registration:
+            AccountStore._validate_registration_username(normalized)
+            return normalized, normalized.casefold()
         if not all(
             character.isalnum() or character in "._@+-"
             for character in normalized
@@ -1372,11 +2101,86 @@ class AccountStore:
         return normalized, normalized.casefold()
 
     @staticmethod
+    def _validate_registration_username(username: str) -> None:
+        if not _is_valid_account_username(username):
+            raise AccountError("账号名只能使用英文字母、数字及 . _ @ + -")
+
+    @staticmethod
     def _normalize_player_name(player_name: str) -> tuple[str, str]:
         normalized = " ".join(player_name.strip().split())
         if not 1 <= len(normalized) <= 12:
             raise AccountError("游戏昵称需要 1–12 个字符")
         return normalized, normalized.casefold()
+
+    @staticmethod
+    def _normalize_email(email: str) -> tuple[str, str]:
+        normalized = email.strip()
+        if (
+            not normalized
+            or len(normalized) > EMAIL_MAX_LENGTH
+            or normalized.count("@") != 1
+            or any(character.isspace() for character in normalized)
+        ):
+            raise AccountError("请输入有效的邮箱地址")
+        local_part, domain = normalized.rsplit("@", 1)
+        if (
+            not local_part
+            or len(local_part) > 64
+            or local_part.startswith(".")
+            or local_part.endswith(".")
+            or ".." in local_part
+            or EMAIL_LOCAL_PART_PATTERN.fullmatch(local_part) is None
+        ):
+            raise AccountError("请输入有效的邮箱地址")
+        try:
+            ascii_domain = domain.rstrip(".").encode("idna").decode("ascii")
+        except UnicodeError as error:
+            raise AccountError("请输入有效的邮箱地址") from error
+        labels = ascii_domain.split(".")
+        if (
+            len(labels) < 2
+            or len(ascii_domain) > 253
+            or any(
+                not label
+                or len(label) > 63
+                or label.startswith("-")
+                or label.endswith("-")
+                or not all(
+                    character.isalnum() or character == "-"
+                    for character in label
+                )
+                for label in labels
+            )
+        ):
+            raise AccountError("请输入有效的邮箱地址")
+        canonical = f"{local_part}@{ascii_domain.lower()}"
+        if len(canonical) > EMAIL_MAX_LENGTH:
+            raise AccountError("请输入有效的邮箱地址")
+        return canonical, canonical.casefold()
+
+    @staticmethod
+    def _validate_email_code(code: str) -> None:
+        if len(code) != 6 or not code.isascii() or not code.isdigit():
+            raise AccountError("验证码需要是 6 位数字")
+
+    @staticmethod
+    def _email_code_hash(code: str, salt: bytes) -> bytes:
+        return hashlib.pbkdf2_hmac(
+            "sha256",
+            code.encode("ascii"),
+            salt,
+            120_000,
+            dklen=32,
+        )
+
+    @staticmethod
+    def _email_quota_day(now: datetime, timezone_name: str):
+        try:
+            local_timezone = ZoneInfo(timezone_name)
+        except ZoneInfoNotFoundError:
+            local_timezone = ZoneInfo("Asia/Shanghai")
+        aware_utc = now.replace(tzinfo=timezone.utc)
+        return aware_utc.astimezone(local_timezone).date()
 
     @staticmethod
     def _validate_password(password: str) -> None:

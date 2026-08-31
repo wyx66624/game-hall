@@ -12,14 +12,16 @@ import socketio
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from .access import access_signing_secret, access_token, verify_access_token
 from .accounts import (
+    EMAIL_MAX_LENGTH,
     USERNAME_MAX_LENGTH,
     USERNAME_MIN_LENGTH,
     AccountError,
+    EmailChallenge,
     account_store,
 )
 from .avatars import (
@@ -27,7 +29,16 @@ from .avatars import (
     AvatarValidationError,
     process_avatar_upload,
 )
-from .games.registry import GAME_CATALOG
+from .games.registry import GAME_CATALOG, GAME_NAMES, game_registration
+from .email_delivery import (
+    EmailDeliveryError,
+    EmailDeliveryUnavailable,
+    email_policy,
+    send_verification_email,
+    smtp_settings,
+)
+from .games.avalon.records import avalon_role_skin_progress as role_skin_progress
+from .games.definition import GameRecordQueryError, GameRecords
 from .guests import GuestSessionError, guest_for_token, issue_guest_session
 from .infrastructure import redis_status
 from .logging_config import (
@@ -36,23 +47,41 @@ from .logging_config import (
     reset_request_context,
 )
 from .realtime import (
+    close_game_engines,
     close_room_state_store,
     maintain_game_rooms,
     persist_room_state,
     replace_account_session_connections,
+    resume_bot_turns,
+    resume_realtime_games,
     restore_room_state,
     sio,
+    warm_game_engines,
 )
 
 
 logger = logging.getLogger(__name__)
-GAME_NAMES = {item["key"]: item["name"] for item in GAME_CATALOG}
+DEFAULT_GAME_RECORDS = GameRecords()
+
+
+def validate_record_query(
+    game: str | None,
+    mode: str | None,
+    variant: str | None,
+) -> None:
+    definition = game_registration(game)
+    records = definition.records if definition else DEFAULT_GAME_RECORDS
+    try:
+        records.validate_query(mode, variant)
+    except GameRecordQueryError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     log_dir = configure_logging()
-    cleanup_task: asyncio.Task | None = None
+    cleanup_task: asyncio.Task[None] | None = None
+    warmup_task: asyncio.Task[None] | None = None
     try:
         logger.info(
             "Game hall is starting",
@@ -64,6 +93,12 @@ async def lifespan(_: FastAPI):
         access_signing_secret()
         account_store().initialize()
         await restore_room_state()
+        warmup_task = asyncio.create_task(
+            warm_game_engines(),
+            name="game-engine-warmup",
+        )
+        await resume_bot_turns()
+        await resume_realtime_games()
         cleanup_task = asyncio.create_task(maintain_game_rooms())
         logger.info(
             "Game hall is ready",
@@ -77,10 +112,15 @@ async def lifespan(_: FastAPI):
         )
         raise
     finally:
+        if warmup_task is not None:
+            warmup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await warmup_task
         if cleanup_task is not None:
             cleanup_task.cancel()
             with suppress(asyncio.CancelledError):
                 await cleanup_task
+        await close_game_engines()
         await persist_room_state()
         await close_room_state_store()
         logger.info(
@@ -156,6 +196,18 @@ class RegisterRequest(BaseModel):
     )
     player_name: str = Field(min_length=1, max_length=12)
     password: str = Field(min_length=6, max_length=128)
+    email: str | None = Field(
+        default=None,
+        min_length=3,
+        max_length=EMAIL_MAX_LENGTH,
+    )
+    email_code: str | None = Field(default=None, min_length=6, max_length=6)
+
+    @model_validator(mode="after")
+    def validate_optional_email_verification(self):
+        if bool(self.email) != bool(self.email_code):
+            raise ValueError("填写邮箱后必须输入邮箱验证码")
+        return self
 
 
 class LoginRequest(BaseModel):
@@ -174,8 +226,36 @@ class RenamePlayerRequest(BaseModel):
     player_name: str = Field(min_length=1, max_length=12)
 
 
+class MigrateUsernameRequest(BaseModel):
+    username: str = Field(
+        min_length=USERNAME_MIN_LENGTH,
+        max_length=USERNAME_MAX_LENGTH,
+    )
+
+
 class AvatarPresetRequest(BaseModel):
     preset: str = Field(min_length=2, max_length=32)
+
+
+class EmailCodeRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=EMAIL_MAX_LENGTH)
+
+
+class EmailVerificationRequest(EmailCodeRequest):
+    code: str = Field(min_length=6, max_length=6)
+
+
+class EmailUnbindRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=6)
+
+
+class PasswordResetCodeRequest(BaseModel):
+    identifier: str = Field(min_length=2, max_length=EMAIL_MAX_LENGTH)
+
+
+class PasswordResetConfirmRequest(PasswordResetCodeRequest):
+    code: str = Field(min_length=6, max_length=6)
+    new_password: str = Field(min_length=6, max_length=128)
 
 
 def bearer_token(authorization: str | None) -> str | None:
@@ -234,6 +314,39 @@ def require_identity_session(
     return identity
 
 
+def _account_error_status(error: AccountError) -> int:
+    message = str(error)
+    if "每天最多" in message or "额度" in message or "等待" in message:
+        return status.HTTP_429_TOO_MANY_REQUESTS
+    return status.HTTP_400_BAD_REQUEST
+
+
+async def _deliver_email_challenge(challenge: EmailChallenge) -> None:
+    policy = email_policy()
+    try:
+        await run_in_threadpool(
+            send_verification_email,
+            challenge.email,
+            challenge.code,
+            challenge.purpose,
+            ttl_minutes=policy.code_ttl_minutes,
+        )
+    except EmailDeliveryError as error:
+        account_store().cancel_email_challenge(challenge.id)
+        logger.exception(
+            "Verification email delivery failed",
+            extra={
+                "account_id": challenge.account_id,
+                "event": "account.email.delivery_failed",
+                "purpose": challenge.purpose,
+            },
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(error),
+        ) from error
+
+
 @api.get("/api/health")
 def health() -> dict[str, str]:
     try:
@@ -281,7 +394,12 @@ def register_account(
     require_front_door(game_hall_access)
     try:
         account, token = account_store().register(
-            payload.username, payload.password, payload.player_name
+            payload.username,
+            payload.password,
+            payload.player_name,
+            email=payload.email,
+            email_code=payload.email_code,
+            policy=email_policy() if payload.email else None,
         )
     except AccountError as error:
         raise HTTPException(
@@ -289,6 +407,44 @@ def register_account(
             detail=str(error),
         ) from error
     return {"ok": True, "token": token, "account": account.as_dict()}
+
+
+@api.post("/api/auth/register/email/code")
+async def request_registration_email_code(
+    payload: EmailCodeRequest,
+    game_hall_access: str | None = Depends(game_hall_access_header),
+) -> dict:
+    require_front_door(game_hall_access)
+    try:
+        smtp_settings()
+        policy = email_policy()
+        challenge = account_store().begin_registration_email_verification(
+            payload.email,
+            policy,
+        )
+    except EmailDeliveryUnavailable as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(error),
+        ) from error
+    except AccountError as error:
+        raise HTTPException(
+            status_code=_account_error_status(error),
+            detail=str(error),
+        ) from error
+    await _deliver_email_challenge(challenge)
+    logger.info(
+        "Registration email verification requested",
+        extra={"event": "account.registration_email.requested"},
+    )
+    return {
+        "ok": True,
+        "expiresAt": challenge.expires_at,
+        "message": (
+            "验证码已经发送，请在 "
+            f"{policy.code_ttl_minutes} 分钟内完成注册"
+        ),
+    }
 
 
 @api.post("/api/auth/login")
@@ -324,6 +480,88 @@ async def login_account(
     return {"ok": True, "token": token, "account": account.as_dict()}
 
 
+@api.post("/api/auth/password-reset/code")
+async def request_password_reset_code(
+    payload: PasswordResetCodeRequest,
+    game_hall_access: str | None = Depends(game_hall_access_header),
+) -> dict:
+    require_front_door(game_hall_access)
+    try:
+        smtp_settings()
+        policy = email_policy()
+        challenge = account_store().begin_password_reset(
+            payload.identifier,
+            policy,
+        )
+    except EmailDeliveryUnavailable as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(error),
+        ) from error
+    except AccountError as error:
+        raise HTTPException(
+            status_code=_account_error_status(error),
+            detail=str(error),
+        ) from error
+    if challenge is None:
+        return {
+            "ok": True,
+            "sent": False,
+            "message": "未找到已绑定邮箱的账号，无法发送验证码",
+        }
+    await _deliver_email_challenge(challenge)
+    logger.info(
+        "Password reset email requested",
+        extra={
+            "account_id": challenge.account_id,
+            "event": "account.password_reset.requested",
+        },
+    )
+    return {
+        "ok": True,
+        "sent": True,
+        "message": "验证码已经发送到账号绑定的邮箱",
+    }
+
+
+@api.post("/api/auth/password-reset/confirm")
+async def confirm_password_reset(
+    payload: PasswordResetConfirmRequest,
+    game_hall_access: str | None = Depends(game_hall_access_header),
+) -> dict:
+    require_front_door(game_hall_access)
+    try:
+        account_id = account_store().reset_password_with_code(
+            payload.identifier,
+            payload.code,
+            payload.new_password,
+            email_policy(),
+        )
+    except (AccountError, EmailDeliveryUnavailable) as error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error),
+        ) from error
+    try:
+        await replace_account_session_connections(account_id)
+    except Exception:
+        logger.exception(
+            "Failed to notify sessions after password reset",
+            extra={
+                "account_id": account_id,
+                "event": "account.password_reset_notification_failed",
+            },
+        )
+    logger.info(
+        "Account password reset completed",
+        extra={
+            "account_id": account_id,
+            "event": "account.password_reset.completed",
+        },
+    )
+    return {"ok": True, "message": "密码已经重置，请使用新密码登录"}
+
+
 @api.post("/api/auth/guest")
 def create_guest_session(
     payload: GuestRequest,
@@ -353,6 +591,155 @@ def current_account(
     return {"ok": True, "account": identity.as_dict()}
 
 
+@api.post("/api/auth/me/email/code")
+async def request_email_binding_code(
+    payload: EmailCodeRequest,
+    authorization: str | None = Header(default=None),
+    game_hall_access: str | None = Depends(game_hall_access_header),
+) -> dict:
+    account = require_account_session(authorization, game_hall_access)
+    try:
+        smtp_settings()
+        policy = email_policy()
+        challenge = account_store().begin_email_binding(
+            account.id,
+            payload.email,
+            policy,
+        )
+    except EmailDeliveryUnavailable as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(error),
+        ) from error
+    except AccountError as error:
+        raise HTTPException(
+            status_code=_account_error_status(error),
+            detail=str(error),
+        ) from error
+    await _deliver_email_challenge(challenge)
+    logger.info(
+        "Account email verification requested",
+        extra={
+            "account_id": account.id,
+            "event": "account.email.verification_requested",
+        },
+    )
+    return {
+        "ok": True,
+        "expiresAt": challenge.expires_at,
+        "message": (
+            "验证码已经发送，请在 "
+            f"{policy.code_ttl_minutes} 分钟内完成绑定"
+        ),
+    }
+
+
+@api.post("/api/auth/me/email/verify")
+def verify_account_email(
+    payload: EmailVerificationRequest,
+    authorization: str | None = Header(default=None),
+    game_hall_access: str | None = Depends(game_hall_access_header),
+) -> dict:
+    account = require_account_session(authorization, game_hall_access)
+    try:
+        updated = account_store().verify_and_bind_email(
+            account.id,
+            payload.email,
+            payload.code,
+            email_policy(),
+        )
+    except (AccountError, EmailDeliveryUnavailable) as error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error),
+        ) from error
+    logger.info(
+        "Account email verified",
+        extra={
+            "account_id": account.id,
+            "event": "account.email.verified",
+        },
+    )
+    return {
+        "ok": True,
+        "account": updated.as_dict(),
+        "message": "邮箱绑定成功",
+    }
+
+
+@api.post("/api/auth/me/email/unbind/code")
+async def request_email_unbind_code(
+    authorization: str | None = Header(default=None),
+    game_hall_access: str | None = Depends(game_hall_access_header),
+) -> dict:
+    account = require_account_session(authorization, game_hall_access)
+    try:
+        smtp_settings()
+        policy = email_policy()
+        challenge = account_store().begin_email_unbinding(
+            account.id,
+            policy,
+        )
+    except EmailDeliveryUnavailable as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(error),
+        ) from error
+    except AccountError as error:
+        raise HTTPException(
+            status_code=_account_error_status(error),
+            detail=str(error),
+        ) from error
+    await _deliver_email_challenge(challenge)
+    logger.info(
+        "Account email unbinding requested",
+        extra={
+            "account_id": account.id,
+            "event": "account.email.unbinding_requested",
+        },
+    )
+    return {
+        "ok": True,
+        "expiresAt": challenge.expires_at,
+        "message": (
+            "解绑验证码已经发送到当前邮箱，请在 "
+            f"{policy.code_ttl_minutes} 分钟内完成验证"
+        ),
+    }
+
+
+@api.post("/api/auth/me/email/unbind")
+def unbind_account_email(
+    payload: EmailUnbindRequest,
+    authorization: str | None = Header(default=None),
+    game_hall_access: str | None = Depends(game_hall_access_header),
+) -> dict:
+    account = require_account_session(authorization, game_hall_access)
+    try:
+        updated = account_store().verify_and_unbind_email(
+            account.id,
+            payload.code,
+            email_policy(),
+        )
+    except (AccountError, EmailDeliveryUnavailable) as error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error),
+        ) from error
+    logger.info(
+        "Account email unbound",
+        extra={
+            "account_id": account.id,
+            "event": "account.email.unbound",
+        },
+    )
+    return {
+        "ok": True,
+        "account": updated.as_dict(),
+        "message": "邮箱已经解绑",
+    }
+
+
 @api.patch("/api/auth/me")
 def rename_current_account(
     payload: RenamePlayerRequest,
@@ -370,6 +757,33 @@ def rename_current_account(
             detail=str(error),
         ) from error
     return {"ok": True, "account": renamed.as_dict()}
+
+
+@api.patch("/api/auth/me/username")
+def migrate_current_account_username(
+    payload: MigrateUsernameRequest,
+    authorization: str | None = Header(default=None),
+    game_hall_access: str | None = Depends(game_hall_access_header),
+) -> dict:
+    account = require_account_session(authorization, game_hall_access)
+    try:
+        updated = account_store().migrate_username(
+            account.id,
+            payload.username,
+        )
+    except AccountError as error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error),
+        ) from error
+    logger.info(
+        "Legacy account username migrated",
+        extra={
+            "account_id": account.id,
+            "event": "account.username.migrated",
+        },
+    )
+    return {"ok": True, "account": updated.as_dict()}
 
 
 @api.patch("/api/auth/me/avatar")
@@ -510,25 +924,27 @@ def logout_account(
 def personal_stats(
     game: str | None = None,
     mode: str | None = None,
+    variant: str | None = None,
     authorization: str | None = Header(default=None),
     game_hall_access: str | None = Depends(game_hall_access_header),
 ) -> dict:
     account = require_account_session(authorization, game_hall_access)
     if game is not None and game not in GAME_NAMES:
         raise HTTPException(status_code=404, detail="没有找到这个游戏")
-    valid_modes = {
-        "minesweeper": {"beginner", "intermediate", "expert"},
-        "avalon": {"standard", "court_undercurrent"},
-    }
-    if mode is not None and mode not in valid_modes.get(game or "", set()):
-        raise HTTPException(status_code=400, detail="游戏模式或难度不正确")
+    validate_record_query(game, mode, variant)
     return {
         "ok": True,
         "summary": account_store().summary_for_account(
-            account.id, game_key=game, game_mode=mode
+            account.id,
+            game_key=game,
+            game_mode=mode,
+            game_variant=variant,
         ),
         "history": account_store().history_for_account(
-            account.id, game_key=game, game_mode=mode
+            account.id,
+            game_key=game,
+            game_mode=mode,
+            game_variant=variant,
         ),
     }
 
@@ -539,9 +955,11 @@ def avalon_role_skin_progress(
     game_hall_access: str | None = Depends(game_hall_access_header),
 ) -> dict:
     account = require_account_session(authorization, game_hall_access)
+    store = account_store()
+    store.initialize()
     return {
         "ok": True,
-        "progress": account_store().avalon_role_skin_progress(account.id),
+        "progress": role_skin_progress(store.engine, account.id),
     }
 
 
@@ -549,22 +967,20 @@ def avalon_role_skin_progress(
 def leaderboard(
     game: str,
     mode: str | None = None,
+    variant: str | None = None,
     authorization: str | None = Header(default=None),
     game_hall_access: str | None = Depends(game_hall_access_header),
 ) -> dict:
     require_identity_session(authorization, game_hall_access)
     if game not in GAME_NAMES:
         raise HTTPException(status_code=404, detail="没有找到这个游戏")
-    valid_modes = {
-        "minesweeper": {"beginner", "intermediate", "expert"},
-        "avalon": {"standard", "court_undercurrent"},
-    }
-    if mode is not None and mode not in valid_modes.get(game, set()):
-        raise HTTPException(status_code=400, detail="游戏模式或难度不正确")
+    validate_record_query(game, mode, variant)
     return {
         "ok": True,
         "players": account_store().leaderboard(
-            game_key=game, game_mode=mode
+            game_key=game,
+            game_mode=mode,
+            game_variant=variant,
         ),
     }
 

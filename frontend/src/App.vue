@@ -5,15 +5,23 @@ import { WifiOff, X } from '@lucide/vue'
 import {
   clearAccountToken,
   clearAccountTokenIfCurrent,
+  confirmPasswordReset,
   createGuestSession,
   loginAccount,
   logoutAccount,
+  migrateAccountUsername,
   renamePlayer,
+  requestEmailBindingCode,
+  requestEmailUnbindCode,
+  requestPasswordResetCode,
+  requestRegistrationEmailCode,
   selectAvatarPreset,
   registerAccount,
   rememberAccountToken,
   storedAccountToken,
   validateAccountToken,
+  verifyEmailBinding,
+  unbindEmail,
   uploadAvatar,
   type AvatarPresetId,
   type AccountProfile,
@@ -37,6 +45,8 @@ import type { ArcadeGameKey, GameCatalogItem } from './types/arcade'
 import AccountGate from './views/AccountGate.vue'
 import ArcadeHome from './views/ArcadeHome.vue'
 import SettingsModal from './components/SettingsModal.vue'
+import UsernameMigrationModal from './components/UsernameMigrationModal.vue'
+import UiIconButton from './components/ui/UiIconButton.vue'
 
 const arcade = useArcadeStore()
 const route = useRoute()
@@ -48,6 +58,20 @@ const accountBusy = ref(false)
 const accountError = ref<string | null>(null)
 const account = ref<AccountProfile | null>(null)
 const showSettings = ref(false)
+const registrationEmailBusy = ref(false)
+const registrationEmailError = ref<string | null>(null)
+const registrationEmailMessage = ref<string | null>(null)
+const registrationEmailRequestedFor = ref('')
+const emailBusy = ref(false)
+const emailError = ref<string | null>(null)
+const emailMessage = ref<string | null>(null)
+const emailCodeSent = ref(false)
+const emailUnbindCodeSent = ref(false)
+const emailInitialValue = ref('')
+const emailRequestedFor = ref('')
+const passwordResetState = ref<'idle' | 'code-sent' | 'complete'>('idle')
+const passwordResetError = ref<string | null>(null)
+const passwordResetMessage = ref<string | null>(null)
 const selectedGame = computed(() => gameCatalogItem(route.params.gameKey))
 const invitedRoomCode = computed(() => (
   route.name === 'room' && typeof route.params.roomCode === 'string'
@@ -119,16 +143,20 @@ watch(
   },
 )
 
-document.title = '游戏大厅'
+document.title = '本体大厅'
+
+function activateGameSession(token: string) {
+  setSocketAccountToken(token)
+  arcade.init()
+  if (!socket.connected) socket.connect()
+}
 
 function enterGame(profile: AccountProfile, token: string) {
   account.value = profile
   activeAccountToken.value = token
   accountState.value = 'authenticated'
   rememberAccountToken(token)
-  setSocketAccountToken(token)
-  arcade.init()
-  if (!socket.connected) socket.connect()
+  if (!profile.usernameMigrationRequired) activateGameSession(token)
 }
 
 function handleAccountReplacement(payload?: { message?: string }) {
@@ -204,6 +232,8 @@ async function register(payload: {
   username: string
   playerName: string
   password: string
+  email?: string
+  emailCode?: string
 }) {
   accountBusy.value = true
   accountError.value = null
@@ -213,11 +243,97 @@ async function register(payload: {
       username: payload.username,
       player_name: payload.playerName,
       password: payload.password,
+      ...(payload.email
+        ? { email: payload.email, email_code: payload.emailCode ?? '' }
+        : {}),
     })
     enterGame(response.account, response.token)
+    registrationEmailError.value = null
+    registrationEmailMessage.value = null
+    registrationEmailRequestedFor.value = ''
   } catch (caught) {
     accountError.value =
       caught instanceof Error ? caught.message : '注册失败，请稍后重试'
+  } finally {
+    accountBusy.value = false
+  }
+}
+
+async function sendRegistrationEmailCode(email: string) {
+  registrationEmailBusy.value = true
+  accountError.value = null
+  registrationEmailError.value = null
+  registrationEmailMessage.value = null
+  registrationEmailRequestedFor.value = email.trim()
+  try {
+    const accessToken = await ensureAccessToken()
+    const response = await requestRegistrationEmailCode(
+      accessToken,
+      email,
+    )
+    registrationEmailMessage.value = response.message
+  } catch (caught) {
+    registrationEmailRequestedFor.value = ''
+    registrationEmailError.value = caught instanceof Error
+      ? caught.message
+      : '验证码发送失败，请稍后重试'
+  } finally {
+    registrationEmailBusy.value = false
+  }
+}
+
+function clearPasswordResetState() {
+  passwordResetState.value = 'idle'
+  passwordResetError.value = null
+  passwordResetMessage.value = null
+}
+
+async function sendPasswordResetCode(identifier: string) {
+  accountBusy.value = true
+  passwordResetError.value = null
+  passwordResetMessage.value = null
+  passwordResetState.value = 'idle'
+  try {
+    const accessToken = await ensureAccessToken()
+    const result = await requestPasswordResetCode(
+      accessToken,
+      identifier,
+    )
+    if (result.sent) {
+      passwordResetMessage.value = result.message
+      passwordResetState.value = 'code-sent'
+    } else {
+      passwordResetError.value = result.message
+    }
+  } catch (caught) {
+    passwordResetError.value = caught instanceof Error
+      ? caught.message
+      : '验证码发送失败，请稍后重试'
+  } finally {
+    accountBusy.value = false
+  }
+}
+
+async function resetPassword(payload: {
+  identifier: string
+  code: string
+  password: string
+}) {
+  accountBusy.value = true
+  passwordResetError.value = null
+  passwordResetMessage.value = null
+  try {
+    const accessToken = await ensureAccessToken()
+    passwordResetMessage.value = await confirmPasswordReset(accessToken, {
+      identifier: payload.identifier,
+      code: payload.code,
+      newPassword: payload.password,
+    })
+    passwordResetState.value = 'complete'
+  } catch (caught) {
+    passwordResetError.value = caught instanceof Error
+      ? caught.message
+      : '密码重置失败，请稍后重试'
   } finally {
     accountBusy.value = false
   }
@@ -255,6 +371,28 @@ async function changePlayerName(playerName: string) {
   } catch (caught) {
     accountError.value =
       caught instanceof Error ? caught.message : '修改游戏昵称失败'
+  } finally {
+    accountBusy.value = false
+  }
+}
+
+async function migrateUsername(username: string) {
+  const token = storedAccountToken()
+  if (!token) return
+  accountBusy.value = true
+  accountError.value = null
+  try {
+    const updated = await migrateAccountUsername(
+      activeAccessToken.value,
+      token,
+      username,
+    )
+    account.value = updated
+    activateGameSession(token)
+  } catch (caught) {
+    accountError.value = caught instanceof Error
+      ? caught.message
+      : '账号名更新失败，请稍后重试'
   } finally {
     accountBusy.value = false
   }
@@ -298,6 +436,120 @@ async function changeCustomAvatar(file: File) {
   }
 }
 
+async function sendEmailBindingCode(email: string) {
+  const token = storedAccountToken()
+  if (!token) return
+  emailBusy.value = true
+  emailError.value = null
+  emailMessage.value = null
+  emailCodeSent.value = false
+  emailUnbindCodeSent.value = false
+  emailRequestedFor.value = email.trim()
+  try {
+    emailMessage.value = await requestEmailBindingCode(
+      activeAccessToken.value,
+      token,
+      email,
+    )
+    emailCodeSent.value = true
+  } catch (caught) {
+    emailRequestedFor.value = ''
+    emailError.value = caught instanceof Error
+      ? caught.message
+      : '验证码发送失败，请稍后重试'
+  } finally {
+    emailBusy.value = false
+  }
+}
+
+async function bindAccountEmail(payload: { email: string; code: string }) {
+  const token = storedAccountToken()
+  if (!token) return
+  emailBusy.value = true
+  emailError.value = null
+  emailMessage.value = null
+  try {
+    const response = await verifyEmailBinding(
+      activeAccessToken.value,
+      token,
+      payload.email,
+      payload.code,
+    )
+    account.value = response.account
+    emailMessage.value = response.message
+    emailCodeSent.value = false
+    emailInitialValue.value = response.account.email ?? ''
+    emailRequestedFor.value = ''
+  } catch (caught) {
+    emailError.value = caught instanceof Error
+      ? caught.message
+      : '邮箱绑定失败，请检查验证码'
+  } finally {
+    emailBusy.value = false
+  }
+}
+
+async function sendEmailUnbindCode() {
+  const token = storedAccountToken()
+  if (!token) return
+  emailBusy.value = true
+  emailError.value = null
+  emailMessage.value = null
+  emailCodeSent.value = false
+  emailUnbindCodeSent.value = false
+  try {
+    const response = await requestEmailUnbindCode(
+      activeAccessToken.value,
+      token,
+    )
+    emailMessage.value = response.message
+    emailUnbindCodeSent.value = true
+  } catch (caught) {
+    emailError.value = caught instanceof Error
+      ? caught.message
+      : '解绑验证码发送失败，请稍后重试'
+  } finally {
+    emailBusy.value = false
+  }
+}
+
+async function unbindAccountEmail(code: string) {
+  const token = storedAccountToken()
+  if (!token) return
+  emailBusy.value = true
+  emailError.value = null
+  emailMessage.value = null
+  try {
+    const response = await unbindEmail(
+      activeAccessToken.value,
+      token,
+      code,
+    )
+    account.value = response.account
+    emailMessage.value = response.message
+    emailCodeSent.value = false
+    emailUnbindCodeSent.value = false
+    emailInitialValue.value = ''
+    emailRequestedFor.value = ''
+  } catch (caught) {
+    emailError.value = caught instanceof Error
+      ? caught.message
+      : '邮箱解绑失败，请检查验证码'
+  } finally {
+    emailBusy.value = false
+  }
+}
+
+function openSettings() {
+  emailInitialValue.value = account.value?.email ?? ''
+  emailRequestedFor.value = ''
+  emailError.value = null
+  emailMessage.value = null
+  emailCodeSent.value = false
+  emailUnbindCodeSent.value = false
+  showSettings.value = true
+}
+
 async function logout() {
   const token = storedAccountToken()
   if (token) {
@@ -338,12 +590,33 @@ onMounted(async () => {
       v-if="accountState !== 'authenticated'"
       :busy="accountBusy || accountState === 'checking'"
       :error="accountError"
+      :registration-email-busy="registrationEmailBusy"
+      :registration-email-error="registrationEmailError"
+      :registration-email-message="registrationEmailMessage"
+      :registration-email-requested-for="registrationEmailRequestedFor"
+      :password-reset-state="passwordResetState"
+      :password-reset-error="passwordResetError"
+      :password-reset-message="passwordResetMessage"
       @login="login"
       @register="register"
+      @registration-email-code="sendRegistrationEmailCode"
       @guest="enterAsGuest"
+      @password-reset-start="clearPasswordResetState"
+      @password-reset-code="sendPasswordResetCode"
+      @password-reset-confirm="resetPassword"
     />
 
     <template v-else-if="account">
+    <UsernameMigrationModal
+      v-if="account.usernameMigrationRequired"
+      :current-username="account.username"
+      :busy="accountBusy"
+      :error="accountError"
+      @migrate="migrateUsername"
+      @logout="logout"
+    />
+
+    <template v-else>
     <div v-if="!arcade.connected" class="connection-banner">
       <WifiOff :size="16" />
       正在重新连接游戏服务器…
@@ -355,16 +628,17 @@ onMounted(async () => {
         v-if="route.name === 'hall'"
         :account="account"
         @logout="logout"
-        @settings="showSettings = true"
+        @settings="openSettings"
         @select="openGame"
         @open-board-games="openBoardGames"
+        @open-room="openRoom"
         @resume-room="resumeRoom"
       />
       <component
         :is="Component"
         v-else-if="route.name === 'board-games'"
         @back="openHall"
-        @settings="showSettings = true"
+        @settings="openSettings"
         @select="openBoardGamePlugin"
       />
       <component
@@ -373,7 +647,7 @@ onMounted(async () => {
         :account="account"
         :game="selectedGame"
         @back="openHall"
-        @settings="showSettings = true"
+        @settings="openSettings"
         @room-entered="openRoom"
         @resume-room="resumeRoom"
       />
@@ -381,7 +655,7 @@ onMounted(async () => {
         :is="Component"
         v-else-if="routedRoomSnapshot"
         :snapshot="routedRoomSnapshot"
-        @settings="showSettings = true"
+        @settings="openSettings"
       />
       <ArcadeHome
         v-else-if="route.name === 'room' && selectedGame"
@@ -389,7 +663,7 @@ onMounted(async () => {
         :game="selectedGame"
         :invited-room="invitedRoomCode"
         @back="openHall"
-        @settings="showSettings = true"
+        @settings="openSettings"
         @room-entered="openRoom"
         @resume-room="resumeRoom"
       />
@@ -400,17 +674,28 @@ onMounted(async () => {
       :account="account"
       :busy="accountBusy"
       :error="accountError"
+      :email-busy="emailBusy"
+      :email-error="emailError"
+      :email-message="emailMessage"
+      :email-code-sent="emailCodeSent"
+      :email-unbind-code-sent="emailUnbindCodeSent"
+      :initial-email="emailInitialValue"
+      :email-requested-for="emailRequestedFor"
       @close="showSettings = false"
       @rename="changePlayerName"
       @avatar-preset="changeAvatarPreset"
       @avatar-upload="changeCustomAvatar"
+      @request-email-code="sendEmailBindingCode"
+      @verify-email="bindAccountEmail"
+      @request-email-unbind-code="sendEmailUnbindCode"
+      @unbind-email="unbindAccountEmail"
     />
 
     <div v-if="arcade.error" class="toast" role="alert">
       <span>{{ arcade.error }}</span>
-      <button class="icon-button" aria-label="关闭提示" @click="arcade.clearError()">
+      <UiIconButton compact class="toast-dismiss" aria-label="关闭提示" @click="arcade.clearError()">
         <X :size="18" />
-      </button>
+      </UiIconButton>
     </div>
 
     <div v-if="arcade.busy" class="busy-indicator" aria-label="正在处理">
@@ -418,6 +703,7 @@ onMounted(async () => {
       <span />
       <span />
     </div>
+    </template>
     </template>
   </div>
 </template>

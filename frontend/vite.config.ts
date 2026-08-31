@@ -2,11 +2,13 @@ import { defineConfig } from 'vitest/config'
 import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, URL } from 'node:url'
 
+const backendTarget = process.env.VITE_DEV_BACKEND ?? 'http://127.0.0.1:10618'
+
 export default defineConfig({
   plugins: [vue()],
   resolve: {
     alias: {
-      '@game-hall/plugin-sdk': fileURLToPath(new URL('./src/pluginSdk.ts', import.meta.url)),
+      '@game-hall/plugin-sdk': fileURLToPath(new URL('./src/plugin-sdk/index.ts', import.meta.url)),
       '@lucide/vue': fileURLToPath(new URL('./node_modules/@lucide/vue', import.meta.url)),
       '@vue/test-utils': fileURLToPath(new URL('./node_modules/@vue/test-utils', import.meta.url)),
       'pinia': fileURLToPath(new URL('./node_modules/pinia', import.meta.url)),
@@ -18,7 +20,7 @@ export default defineConfig({
     environment: 'jsdom',
     include: [
       'src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}',
-      '../third_party_games/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}',
+      '../game-hall-community-games/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}',
     ],
   },
   server: {
@@ -27,9 +29,9 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
-      '/api': 'http://127.0.0.1:10618',
+      '/api': backendTarget,
       '/socket.io': {
-        target: 'http://127.0.0.1:10618',
+        target: backendTarget,
         ws: true,
       },
     },

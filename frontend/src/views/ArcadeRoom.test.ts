@@ -3,21 +3,25 @@ import { flushPromises, mount, shallowMount } from '@vue/test-utils'
 import type {
   ArcadeGameKey,
   ArcadeSnapshot,
-  AvalonArcadeSnapshot,
 } from '../types/arcade'
 import * as clipboard from '../clipboard'
 import RoomPageHeader from '../components/RoomPageHeader.vue'
+import RoomPlayerRoster from '../components/RoomPlayerRoster.vue'
 import { useArcadeStore } from '../stores/arcade'
-import type { RoomSnapshot as AvalonRoomSnapshot } from '../types/avalon'
+import type {
+  AvalonArcadeSnapshot,
+  RoomSnapshot as AvalonRoomSnapshot,
+} from '../games/avalon/types'
 import ArcadeRoom from './ArcadeRoom.vue'
 import AvalonTable from '../games/avalon/AvalonTable.vue'
+import ChessBoard from '../games/chess/ChessBoard.vue'
 import { rememberAccessToken } from '../access'
 import { rememberAccountToken } from '../account'
 import {
   defaultRoleSkinLoadout,
   rememberRoleSkinLoadout,
   storedRoleSkinLoadout,
-} from '../gameRoleSkins'
+} from '../games/avalon/roleSkins'
 
 function roleSkinProgressResponse(legacyAllUnlocked = true): Response {
   const roleProgress = {
@@ -29,6 +33,8 @@ function roleSkinProgressResponse(legacyAllUnlocked = true): Response {
     ok: true,
     progress: {
       legacyAllUnlocked,
+      eventAllUnlocked: false,
+      eventEndsAt: null,
       rankedOnly: true,
       upgradeWinsRequired: 2,
       ultimateWinsRequired: 5,
@@ -46,6 +52,11 @@ function roleSkinProgressResponse(legacyAllUnlocked = true): Response {
       ),
     },
   }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+}
+
+async function settleLazyComponents(): Promise<void> {
+  await vi.dynamicImportSettled()
+  await flushPromises()
 }
 
 function snapshot(gameKey: ArcadeGameKey): ArcadeSnapshot {
@@ -70,6 +81,7 @@ function snapshot(gameKey: ArcadeGameKey): ArcadeSnapshot {
       canStart: false,
       canRestart: false,
       canAct: false,
+      canAddAiPlayer: gameKey === 'avalon',
       canKickPlayers: true,
       canDissolve: true,
       canEditRules: true,
@@ -215,7 +227,6 @@ function avalonSnapshot(
       canGrantDagger: false,
       canDissentingAssassinate: false,
       canEarlyAssassinate: false,
-      canAddAiPlayer: phase === 'lobby',
       canRestart: false,
     },
   }
@@ -231,6 +242,7 @@ function avalonSnapshot(
   outer.minimumPlayers = 5
   outer.requiredPlayers = 10
   outer.actions.canStart = false
+  outer.actions.canAddAiPlayer = phase === 'lobby'
   outer.actions.canDissolve = phase === 'lobby'
   outer.actions.canEditRules = phase === 'lobby'
   return { ...outer, gameKey: 'avalon', game: inner }
@@ -242,7 +254,54 @@ describe('ArcadeRoom', () => {
     sessionStorage.clear()
   })
 
-  afterEach(() => vi.unstubAllGlobals())
+  afterEach(async () => {
+    await vi.dynamicImportSettled()
+    vi.unstubAllGlobals()
+    document.body.innerHTML = ''
+  })
+
+  it('shows the fixed perspective and everyone currently watching', () => {
+    const next = snapshot('gomoku')
+    next.phase = 'playing'
+    next.players = [
+      { id: 'p1', name: '玩家一', seat: 0, connected: true, isHost: true },
+      { id: 'p2', name: '玩家二', seat: 1, connected: true, isHost: false },
+    ]
+    next.self = { id: 'p2', name: '玩家二', seat: 1 }
+    next.viewer = {
+      mode: 'spectator',
+      id: 's1',
+      accountId: 'spectator-account',
+      name: '观众甲',
+      targetPlayerId: 'p2',
+    }
+    next.spectators = [
+      {
+        id: 's1',
+        name: '观众甲',
+        targetPlayerId: 'p2',
+        targetPlayerName: '玩家二',
+      },
+      {
+        id: 's2',
+        name: '观众乙',
+        targetPlayerId: 'p1',
+        targetPlayerName: '玩家一',
+      },
+    ]
+
+    const wrapper = shallowMount(ArcadeRoom, {
+      props: { snapshot: next },
+      global: { plugins: [createPinia()] },
+    })
+
+    expect(wrapper.get('.spectator-mode-banner').text()).toContain('玩家二')
+    expect(wrapper.get('.arcade-spectator-strip').text()).toContain('观众甲（你）')
+    expect(wrapper.get('.arcade-spectator-strip').text()).toContain('观众乙')
+    expect(wrapper.get('.arcade-spectator-strip').text()).toContain('正在观看 玩家一')
+    expect(wrapper.findComponent({ name: 'ArcadeChatPanel' }).props('readOnly')).toBe(true)
+    expect(wrapper.findComponent({ name: 'RoomRecordActions' }).exists()).toBe(false)
+  })
 
   it('offers five local skins for supported multiplayer games', async () => {
     const wrapper = mount(ArcadeRoom, {
@@ -267,6 +326,49 @@ describe('ArcadeRoom', () => {
     expect(wrapper.get('.arcade-room').attributes('data-game-skin')).toBeUndefined()
   })
 
+  it('renders international chess through the built-in game registry', async () => {
+    const room = snapshot('chess')
+    room.gameName = '国际象棋'
+    room.phase = 'playing'
+    room.players = [
+      { id: 'p1', name: '白方', seat: 0, connected: true, isHost: true },
+      { id: 'p2', name: '黑方', seat: 1, connected: true, isHost: false },
+    ]
+    room.actions.canAct = true
+    room.game = {
+      board: [
+        ['bR', 'bN', 'bB', 'bQ', 'bK', 'bB', 'bN', 'bR'],
+        Array(8).fill('bP'),
+        ...Array.from({ length: 4 }, () => Array(8).fill(null)),
+        Array(8).fill('wP'),
+        ['wR', 'wN', 'wB', 'wQ', 'wK', 'wB', 'wN', 'wR'],
+      ],
+      turnPlayerId: 'p1',
+      colors: { p1: 'white', p2: 'black' },
+      viewerColor: 'white',
+      lastMove: null,
+      moveHistory: [],
+      capturedPieces: [],
+      legalMoves: [],
+      whiteInCheck: false,
+      blackInCheck: false,
+      checkedColor: null,
+      halfmoveClock: 0,
+      fullmoveNumber: 1,
+    }
+
+    const wrapper = mount(ArcadeRoom, {
+      props: { snapshot: room },
+      global: { plugins: [createPinia()] },
+    })
+    await settleLazyComponents()
+
+    expect(wrapper.findComponent(ChessBoard).exists()).toBe(true)
+    expect(wrapper.findAll('.chess-cell')).toHaveLength(64)
+    expect(wrapper.get('.arcade-room').classes()).toContain('arcade-room--board-game')
+    expect(wrapper.get('.arcade-room').attributes('data-game-skin')).toBe('classic-wood')
+  })
+
   it('uses the wide desktop layout only for wide table games', async () => {
     const wrapper = shallowMount(ArcadeRoom, {
       props: { snapshot: snapshot('doudizhu') },
@@ -281,6 +383,10 @@ describe('ArcadeRoom', () => {
     expect(wrapper.get('.arcade-room').classes()).not.toContain('arcade-room--wide')
     await wrapper.setProps({ snapshot: snapshot('minesweeper') })
     expect(wrapper.get('.arcade-room').classes()).toContain('arcade-room--wide')
+    await wrapper.setProps({ snapshot: snapshot('plugin-pyramid-solitaire') })
+    expect(wrapper.get('.arcade-room').classes()).toContain('arcade-room--pyramid-wide')
+    await wrapper.setProps({ snapshot: snapshot('plugin-crazy-futures') })
+    expect(wrapper.get('.arcade-room').classes()).toContain('arcade-room--crazy-futures-full')
   })
 
   it('marks active board rooms for the mobile board-first layout', () => {
@@ -302,28 +408,53 @@ describe('ArcadeRoom', () => {
     )
   })
 
-  it('uses the shared solo room shell for a one-player plugin', () => {
-    const room = snapshot('plugin-number-vault')
-    room.gameName = '数字密匣'
-    room.requiredPlayers = 1
-    room.phase = 'playing'
-    room.actions.canAct = true
-    room.game = {
-      minimum: 1,
-      maximum: 20,
-      maxAttempts: 6,
-      remainingAttempts: 6,
-      guesses: [],
-      hint: 'ready',
-      answer: null,
-      won: false,
-    }
+  it('returns to the top when a waiting room enters the match', async () => {
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined)
+    const room = snapshot('pixel_push')
     const wrapper = shallowMount(ArcadeRoom, {
       props: { snapshot: room },
       global: { plugins: [createPinia()] },
     })
 
-    expect(wrapper.getComponent(RoomPageHeader).props('title')).toBe('数字密匣')
+    await wrapper.setProps({
+      snapshot: { ...room, phase: 'playing' },
+    })
+    await wrapper.vm.$nextTick()
+
+    expect(scrollTo).toHaveBeenCalledWith({ top: 0, left: 0, behavior: 'auto' })
+  })
+
+  it('labels a guest match result as unranked instead of saved', () => {
+    const room = snapshot('pixel_push')
+    room.phase = 'finished'
+    room.statsEligible = false
+    room.winReason = '玩家一成为推推王'
+    room.winnerPlayerIds = ['p1']
+    const wrapper = shallowMount(ArcadeRoom, {
+      props: { snapshot: room },
+      global: { plugins: [createPinia()] },
+    })
+
+    expect(wrapper.get('.result-banner').text()).toContain('休闲局不计战绩')
+    expect(wrapper.get('.result-banner').text()).not.toContain('战绩已保存')
+  })
+
+  it('uses the shared solo room shell for a one-player game', () => {
+    const room = snapshot('hanoi')
+    room.gameName = '汉诺塔'
+    room.requiredPlayers = 1
+    room.phase = 'playing'
+    room.actions.canAct = true
+    room.game = { elapsedMs: 0, won: false }
+    const wrapper = shallowMount(ArcadeRoom, {
+      props: { snapshot: room },
+      global: {
+        plugins: [createPinia()],
+        stubs: { RoomPlayerRoster: false },
+      },
+    })
+
+    expect(wrapper.getComponent(RoomPageHeader).props('title')).toBe('汉诺塔挑战')
     expect(wrapper.find('.arcade-player-strip').exists()).toBe(false)
     expect(wrapper.findComponent({ name: 'ArcadeChatPanel' }).exists()).toBe(false)
   })
@@ -356,12 +487,18 @@ describe('ArcadeRoom', () => {
       props: { snapshot: room },
       global: { plugins: [pinia] },
     })
+    await settleLazyComponents()
 
     expect(wrapper.findAll('main.arcade-room')).toHaveLength(1)
-    expect(wrapper.find('.game-page').exists()).toBe(false)
     expect(wrapper.get('.arcade-player-strip').text()).toContain('AI玩家 1')
     expect(wrapper.get('.role-skin-loadout').text()).toContain('开局后锁定')
-    expect(wrapper.findAll('[data-role-skin-role]')).toHaveLength(8)
+    expect(wrapper.findAll('[data-role-skin-role]')).toHaveLength(10)
+    expect(wrapper.get('[data-role-skin-role="shadow_merlin"]').text()).toContain(
+      '暗影梅林',
+    )
+    expect(wrapper.get('[data-role-skin-role="dissenting_courtier"]').text()).toContain(
+      '心怀异念之臣',
+    )
     expect(wrapper.findAll('.exit-room-trigger')).toHaveLength(1)
     expect(
       wrapper.find('.room-page-navigation .exit-room-trigger').exists(),
@@ -372,8 +509,38 @@ describe('ArcadeRoom', () => {
 
     await wrapper.get('.self-number-trigger').trigger('click')
     expect(wrapper.get('.player-number-list').text()).toContain('AI玩家 1')
-    await wrapper.get('.room-rule-actions button').trigger('click')
-    expect(action).toHaveBeenCalledWith('add_ai')
+    expect(wrapper.get('.room-ai-seat-control').text()).toContain('添加 AI 玩家')
+    expect(wrapper.find('.room-rule-actions .room-ai-seat-control').exists()).toBe(false)
+    await wrapper.get('.room-ai-add-button').trigger('click')
+    expect(action).toHaveBeenCalledWith('add_ai', { difficulty: 'normal' })
+  })
+
+  it('adds a board-game AI with the selected difficulty', async () => {
+    const pinia = createPinia()
+    const arcade = useArcadeStore(pinia)
+    const action = vi.spyOn(arcade, 'action').mockResolvedValue()
+    const room = snapshot('xiangqi')
+    room.actions.canAddAiPlayer = true
+    room.ai = {
+      defaultDifficulty: 'normal',
+      difficulties: [
+        { key: 'easy', label: '简单' },
+        { key: 'normal', label: '普通' },
+        { key: 'hard', label: '困难' },
+      ],
+    }
+    const wrapper = mount(ArcadeRoom, {
+      props: { snapshot: room },
+      global: { plugins: [pinia] },
+    })
+
+    await wrapper.get('[aria-label="AI 难度"]').setValue('hard')
+    expect(wrapper.get('.arcade-player-strip .room-ai-seat-control').text()).toContain(
+      '添加 AI 玩家',
+    )
+    await wrapper.get('.room-ai-add-button').trigger('click')
+
+    expect(action).toHaveBeenCalledWith('add_ai', { difficulty: 'hard' })
   })
 
   it('stores a separate selected style for each Avalon role', async () => {
@@ -384,7 +551,7 @@ describe('ArcadeRoom', () => {
       props: { snapshot: avalonSnapshot() },
       global: { plugins: [createPinia()] },
     })
-    await flushPromises()
+    await settleLazyComponents()
 
     await wrapper.get('[data-role-skin-role="merlin"]').trigger('click')
     document.body.querySelector<HTMLButtonElement>(
@@ -398,12 +565,13 @@ describe('ArcadeRoom', () => {
     wrapper.unmount()
   })
 
-  it('uses the loyal-servant selection for the dissenting courtier in play', async () => {
+  it('uses the independent dissenting-courtier selection in play', async () => {
     rememberAccessToken('access-token')
     rememberAccountToken('account-token')
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(roleSkinProgressResponse()))
     const loadout = defaultRoleSkinLoadout()
-    loadout.loyal_servant = 'royal-codex'
+    loadout.loyal_servant = 'classic-tabletop'
+    loadout.dissenting_courtier = 'dark-chronicle'
     rememberRoleSkinLoadout('account-1', loadout)
     const room = avalonSnapshot('role_reveal')
     const role = room.game.self.role
@@ -411,16 +579,39 @@ describe('ArcadeRoom', () => {
       role.code = 'dissenting_courtier'
       role.label = '心怀异念之臣'
     }
-    const wrapper = shallowMount(ArcadeRoom, {
+    const wrapper = mount(ArcadeRoom, {
       props: { snapshot: room },
       global: { plugins: [createPinia()] },
     })
-    await flushPromises()
+    await settleLazyComponents()
 
-    expect(wrapper.getComponent(AvalonTable).props('roleSkin')).toBe('royal-codex')
+    expect(wrapper.getComponent(AvalonTable).props('roleSkin')).toBe('dark-chronicle')
   })
 
-  it('balances a seven-player Avalon lobby instead of leaving one orphan card', () => {
+  it('uses the independent shadow Merlin selection in play', async () => {
+    rememberAccessToken('access-token')
+    rememberAccountToken('account-token')
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(roleSkinProgressResponse()))
+    const loadout = defaultRoleSkinLoadout()
+    loadout.merlin = 'classic-tabletop'
+    loadout.shadow_merlin = 'grail-myth'
+    rememberRoleSkinLoadout('account-1', loadout)
+    const room = avalonSnapshot('role_reveal')
+    const role = room.game.self.role
+    if (role) {
+      role.code = 'shadow_merlin'
+      role.label = '暗影梅林'
+    }
+    const wrapper = mount(ArcadeRoom, {
+      props: { snapshot: room },
+      global: { plugins: [createPinia()] },
+    })
+    await settleLazyComponents()
+
+    expect(wrapper.getComponent(AvalonTable).props('roleSkin')).toBe('grail-myth')
+  })
+
+  it('passes every seat in a seven-player Avalon lobby to the shared roster', () => {
     const room = avalonSnapshot()
     room.players = Array.from({ length: 7 }, (_, index) => ({
       id: `p${index + 1}`,
@@ -435,13 +626,9 @@ describe('ArcadeRoom', () => {
       global: { plugins: [createPinia()] },
     })
 
-    const playerStrip = wrapper.get('.arcade-player-strip')
-    const playerCards = playerStrip.findAll('article')
-    expect(playerStrip.attributes('data-player-columns')).toBe('4')
-    expect(playerStrip.attributes('style')).toContain(
-      '--player-card-width: calc(25% - 7.5px)',
-    )
-    expect(playerCards).toHaveLength(7)
+    const roster = wrapper.getComponent(RoomPlayerRoster)
+    expect(roster.props('players')).toHaveLength(7)
+    expect(roster.props('canAddAiPlayer')).toBe(true)
   })
 
   it('keeps Avalon rules, identity, table and chat in the shared room page', async () => {
@@ -466,6 +653,7 @@ describe('ArcadeRoom', () => {
     expect(wrapper.get('.rules-modal').text()).toContain('心怀异念之臣')
 
     await wrapper.setProps({ snapshot: avalonSnapshot('role_reveal') })
+    await settleLazyComponents()
     expect(wrapper.find('[aria-label="查看我的战绩"]').exists()).toBe(true)
     expect(wrapper.find('[aria-label="查看排行榜"]').exists()).toBe(true)
     expect(wrapper.find('[aria-label="打开设置"]').exists()).toBe(true)
@@ -492,7 +680,13 @@ describe('ArcadeRoom', () => {
     })
     const wrapper = shallowMount(ArcadeRoom, {
       props: { snapshot: playingRoom },
-      global: { plugins: [createPinia()] },
+      global: {
+        plugins: [createPinia()],
+        stubs: {
+          RoomPlayerRoster: false,
+          RoomPlayerSeat: false,
+        },
+      },
     })
 
     expect(wrapper.text()).toContain('掉线保护 10 分钟')
@@ -529,12 +723,12 @@ describe('ArcadeRoom', () => {
     expect(qrButtons).toHaveLength(2)
     await qrButtons[0]?.trigger('click')
 
-    expect(wrapper.get('.qr-modal').text()).toContain('扫描加入测试游戏房间')
-    expect(wrapper.get('.qr-modal').text()).toContain('TEST')
+    expect(document.body.querySelector('.qr-modal')?.textContent).toContain('扫描加入测试游戏房间')
+    expect(document.body.querySelector('.qr-modal')?.textContent).toContain('TEST')
 
     await wrapper.setProps({ snapshot: snapshot('hanoi') })
     expect(wrapper.find('[aria-label="显示加入二维码"]').exists()).toBe(false)
-    expect(wrapper.find('.qr-modal').exists()).toBe(false)
+    expect(document.body.querySelector('.qr-modal')).toBeNull()
   })
 
   it('uses the shared confirmation before dissolving a multiplayer room', async () => {
@@ -547,12 +741,12 @@ describe('ArcadeRoom', () => {
     })
 
     await wrapper.get('.dissolve-room-trigger').trigger('click')
-    expect(wrapper.get('.dissolve-room-modal').text()).toContain(
+    expect(document.body.querySelector('.dissolve-room-modal')?.textContent).toContain(
       '所有等待中的玩家都会返回大厅',
     )
     expect(dissolveRoom).not.toHaveBeenCalled()
 
-    await wrapper.get('.dissolve-room-actions .danger').trigger('click')
+    document.body.querySelector<HTMLButtonElement>('.confirm-modal-actions .ui-button--danger')!.click()
     await flushPromises()
 
     expect(dissolveRoom).toHaveBeenCalledOnce()
@@ -595,7 +789,7 @@ describe('ArcadeRoom', () => {
 
     await wrapper.get('[aria-label="移除玩家二"]').trigger('click')
     expect(document.body.querySelector('.kick-player-modal')?.textContent).toContain('移除玩家二？')
-    document.body.querySelector<HTMLButtonElement>('.kick-player-actions .danger')?.click()
+    document.body.querySelector<HTMLButtonElement>('.confirm-modal-actions .ui-button--danger')?.click()
     await flushPromises()
 
     expect(kickPlayer).toHaveBeenCalledWith('p2')
@@ -613,12 +807,13 @@ describe('ArcadeRoom', () => {
     })
 
     await wrapper.get('.exit-room-trigger').trigger('click')
-    expect(wrapper.get('.exit-room-modal').text()).toContain(
+    expect(document.body.querySelector('.exit-room-modal')?.textContent).toContain(
       '离开房间并让出座位',
     )
     expect(leaveRoom).not.toHaveBeenCalled()
 
-    await wrapper.get('.exit-room-modal .danger-button').trigger('click')
+    document.body.querySelector<HTMLButtonElement>('.exit-room-modal .ui-button--danger')!.click()
+    await wrapper.vm.$nextTick()
 
     expect(leaveRoom).toHaveBeenCalledOnce()
   })
@@ -637,13 +832,15 @@ describe('ArcadeRoom', () => {
     })
 
     await wrapper.get('.exit-room-trigger').trigger('click')
-    expect(wrapper.get('.exit-room-modal').text()).toContain('暂时返回')
-    expect(wrapper.get('.exit-room-modal').text()).toContain('认输并退出')
-    await wrapper.get('.exit-room-modal .secondary-button').trigger('click')
+    expect(document.body.querySelector('.exit-room-modal')?.textContent).toContain('暂时返回')
+    expect(document.body.querySelector('.exit-room-modal')?.textContent).toContain('认输并退出')
+    document.body.querySelector<HTMLButtonElement>('.exit-room-modal .ui-button--secondary')!.click()
+    await wrapper.vm.$nextTick()
     expect(detachRoom).toHaveBeenCalledOnce()
 
     await wrapper.get('.exit-room-trigger').trigger('click')
-    await wrapper.get('.exit-room-modal .danger-button').trigger('click')
+    document.body.querySelector<HTMLButtonElement>('.exit-room-modal .ui-button--danger')!.click()
+    await wrapper.vm.$nextTick()
     expect(abandonRoom).toHaveBeenCalledOnce()
   })
 
@@ -660,8 +857,9 @@ describe('ArcadeRoom', () => {
     })
 
     await wrapper.get('.exit-room-trigger').trigger('click')
-    expect(wrapper.get('.exit-room-modal').text()).toContain('放弃当前进度')
-    await wrapper.get('.exit-room-modal .danger-button').trigger('click')
+    expect(document.body.querySelector('.exit-room-modal')?.textContent).toContain('放弃当前进度')
+    document.body.querySelector<HTMLButtonElement>('.exit-room-modal .ui-button--danger')!.click()
+    await wrapper.vm.$nextTick()
     expect(abandonRoom).toHaveBeenCalledOnce()
   })
 
@@ -712,12 +910,48 @@ describe('ArcadeRoom', () => {
       .findAll('.rule-editor-modal .game-rule-settings button')
       .find((button) => button.text().includes('正好五子'))
     await exactFive?.trigger('click')
-    await wrapper.get('.rule-editor-modal > .primary-button').trigger('click')
+    await wrapper.get('.rule-editor-modal > .ui-button--primary').trigger('click')
     await flushPromises()
 
     expect(updateRules).toHaveBeenCalledWith(
       expect.objectContaining({ winRule: 'exact_five' }),
     )
     expect(wrapper.find('.rule-editor-modal').exists()).toBe(false)
+  })
+
+  it('opens the one night werewolf flow and role guide from one place', async () => {
+    const room = snapshot('one_night_werewolf')
+    room.gameName = '一夜狼人'
+    room.options = { rolePreset: 'standard', listed: true, allowSpectators: false }
+    room.game = {
+      roleDeck: [],
+      roleGuide: [
+        { code: 'werewolf', label: '狼人', alignment: 'werewolf', description: '查看其他狼人。' },
+        { code: 'seer', label: '预言家', alignment: 'village', description: '查看玩家牌或中央牌。' },
+        { code: 'tanner', label: '皮匠', alignment: 'tanner', description: '希望自己被处决。' },
+      ],
+      self: { initialRole: null, nightResults: [] },
+      night: { isMyTurn: false, prompt: null },
+      votesSubmitted: 0,
+      hasVoted: false,
+      resolution: null,
+      legal: {},
+    }
+    const wrapper = mount(ArcadeRoom, {
+      props: { snapshot: room },
+      global: { plugins: [createPinia()] },
+    })
+    await settleLazyComponents()
+
+    const guideButton = wrapper
+      .findAll('.room-rule-actions button')
+      .find(button => button.text().includes('规则与角色'))
+    await guideButton?.trigger('click')
+
+    const guide = wrapper.get('.one-night-rules-modal')
+    expect(guide.text()).toContain('玩法流程、角色技能、行动限制与胜负条件')
+    expect(guide.text()).toContain('狼人')
+    expect(guide.text()).toContain('预言家')
+    expect(guide.text()).toContain('皮匠')
   })
 })

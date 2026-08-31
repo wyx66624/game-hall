@@ -6,7 +6,13 @@ const password = 'SmokePass123!'
 
 async function jsonRequest(path, options = {}) {
   const response = await fetch(`${baseUrl}${path}`, options)
-  const body = await response.json()
+  const text = await response.text()
+  let body
+  try {
+    body = JSON.parse(text)
+  } catch {
+    throw new Error(`${path}: HTTP ${response.status} ${text.slice(0, 200)}`)
+  }
   if (!response.ok) {
     throw new Error(`${path}: ${body.detail ?? response.statusText}`)
   }
@@ -24,7 +30,7 @@ async function register(accessToken, index) {
     body: JSON.stringify({
       username,
       password,
-      player_name: `冒烟玩家${index}`,
+      player_name: `冒烟${index}${prefix.slice(-6)}`,
     }),
   })
   return { ...result, username }
@@ -62,6 +68,22 @@ function emitAck(socket, event, payload = {}) {
       }
       resolve(response)
     })
+  })
+}
+
+function waitForSocketEvent(socket, event, predicate, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      socket.off(event, handler)
+      reject(new Error(`${event}: timed out`))
+    }, timeoutMs)
+    function handler(payload) {
+      if (!predicate(payload)) return
+      clearTimeout(timeout)
+      socket.off(event, handler)
+      resolve(payload)
+    }
+    socket.on(event, handler)
   })
 }
 
@@ -120,6 +142,41 @@ async function playReaction(client) {
   return created.roomCode
 }
 
+async function playPixelPush(clients) {
+  const created = await emitAck(clients[0], 'arcade:create', {
+    game_key: 'pixel_push',
+    options: { arena: 'moon_station' },
+  })
+  await emitAck(clients[1], 'arcade:join', {
+    game_key: 'pixel_push',
+    room_code: created.roomCode,
+  })
+  const frame = waitForSocketEvent(
+    clients[0],
+    'arcade:frame',
+    payload => payload.roomCode === created.roomCode
+      && payload.players?.some(player => player.lastInputSequence === 0),
+  )
+  await emitAck(clients[0], 'arcade:start')
+  const input = await emitAck(clients[0], 'arcade:input', {
+    sequence: 0,
+    input_mask: 8 | 16,
+  })
+  if (!input.accepted) throw new Error('pixel_push 首个实时输入未被接受')
+  await frame
+  await emitAck(clients[0], 'arcade:action', {
+    action: 'resign',
+    payload: {},
+  })
+  for (const client of clients) {
+    const left = await emitAck(client, 'arcade:leave')
+    if (left.seatPreserved) {
+      throw new Error('pixel_push 已结束房间仍然要求续局')
+    }
+  }
+  return created.roomCode
+}
+
 async function playHanoi(client) {
   const created = await emitAck(client, 'arcade:create', {
     game_key: 'hanoi',
@@ -139,49 +196,15 @@ async function playHanoi(client) {
   return created.roomCode
 }
 
-async function playNumberVault(client) {
-  const created = await emitAck(client, 'arcade:create', {
-    game_key: 'plugin-number-vault',
-  })
-  await emitAck(client, 'arcade:start')
-  await emitAck(client, 'arcade:action', {
-    action: 'guess',
-    payload: { value: 10 },
-  })
-  await emitAck(client, 'arcade:abandon')
-  return created.roomCode
-}
-
-async function playStarStones(clients) {
-  const created = await emitAck(clients[0], 'arcade:create', {
-    game_key: 'plugin-star-stones',
-    options: { firstPlayer: 'host' },
-  })
-  await emitAck(clients[1], 'arcade:join', {
-    game_key: 'plugin-star-stones',
-    room_code: created.roomCode,
-  })
-  await emitAck(clients[0], 'arcade:start')
-  await emitAck(clients[0], 'arcade:action', {
-    action: 'take',
-    payload: { count: 3 },
-  })
-  await emitAck(clients[1], 'arcade:action', {
-    action: 'take',
-    payload: { count: 2 },
-  })
-  await emitAck(clients[0], 'arcade:abandon')
-  const left = await emitAck(clients[1], 'arcade:leave')
-  if (left.seatPreserved) throw new Error('星石争夺结束后仍然要求续局')
-  return created.roomCode
-}
-
 const sockets = []
 try {
   const access = await jsonRequest('/api/access/session', {
     method: 'POST',
   })
-  const accounts = await Promise.all([1, 2, 3].map((index) => register(access.token, index)))
+  const accounts = []
+  for (const index of [1, 2, 3, 4]) {
+    accounts.push(await register(access.token, index))
+  }
   for (const account of accounts) {
     sockets.push(await connectClient(access.token, account.token))
   }
@@ -201,11 +224,9 @@ try {
   rooms.junqiFlip = await playToResignation(
     'junqi', sockets.slice(0, 2), { mode: 'flip' },
   )
+  rooms.pixelPush = await playPixelPush(sockets.slice(0, 2))
   rooms.reaction = await playReaction(sockets[0])
   rooms.hanoi = await playHanoi(sockets[0])
-  rooms.pluginStarStones = await playStarStones(sockets.slice(0, 2))
-  rooms.pluginNumberVault = await playNumberVault(sockets[0])
-
   const guest = await createGuest(access.token)
   const guestSocket = await connectClient(access.token, guest.token)
   sockets.push(guestSocket)
@@ -227,8 +248,7 @@ try {
     'poker',
     'doudizhu',
     'junqi',
-    'plugin-number-vault',
-    'plugin-star-stones',
+    'pixel_push',
   ]) {
     if (!catalogKeys.has(gameKey)) throw new Error(`游戏目录缺少 ${gameKey}`)
   }
@@ -236,9 +256,9 @@ try {
     'gomoku',
     'xiangqi',
     'go',
+    'pixel_push',
     'poker',
     'doudizhu',
-    'plugin-star-stones',
   ]) {
     const stats = await jsonRequest(`/api/stats/me?game=${gameKey}`, { headers })
     if (stats.summary.games !== 1 || stats.history[0]?.gameKey !== gameKey) {

@@ -7,26 +7,33 @@ Each skin directory follows the same contract:
 ├── preview.webp              # 1024 × 768, 4 × 2 role overview
 └── roles/                    # 1024 × 1536 portraits
     ├── assassin.webp
+    ├── dissenting-courtier.webp
     ├── loyal-servant.webp
     ├── merlin.webp
     ├── minion.webp
     ├── mordred.webp
     ├── morgana.webp
     ├── oberon.webp
-    └── percival.webp
+    ├── percival.webp
+    └── shadow-merlin.webp
 ```
 
 Preview order is Merlin, Percival, Loyal Servant, Assassin, Morgana,
 Mordred, Oberon, and Minion. Runtime IDs, names, tiers, previews, and role
-artwork are registered in `frontend/src/gameRoleSkins.ts`.
+artwork are registered in `frontend/src/games/avalon/roleSkins.ts`.
+
+The in-game loadout contains all ten roles. Shadow Merlin has dedicated art
+while sharing Merlin's unlock progress. The Dissenting Courtier has dedicated
+art and an independent selected style while sharing Loyal Servant unlocks.
 
 ## Generated skin prompts
 
 The two skins below were created with the built-in image generation tool.
 All portraits use a vertical 2:3 composition, one centered waist-up character,
-safe margins, and a darker lower third for the in-game text overlay. They must
-not contain written text, letters, numbers, logos, watermarks, card frames, or
-modern clothing.
+and consistent character scale. Artwork must continue cleanly through the
+bottom edge without a darkened lower third, fade, footer, border, or blank band.
+It must not contain written text, letters, numbers, logos, watermarks, card
+frames, or modern clothing.
 
 ### `classic-tabletop`
 
@@ -46,7 +53,7 @@ lake ruins, engraved mithril, pearl inlay, gold or silver filigree, layered
 silk and velvet, jewel accents, realistic hair and skin, and magical particles.
 Good roles use radiant sacred-lake light; evil roles use distinct ruby,
 amethyst, storm, eclipse, and amber-dusk treatments while remaining readable.
-Avoid parchment, manuscript, stained-glass, and flat-vector treatments so the
+Avoid parchment, manuscript, decorative-glass, and flat-vector treatments so the
 skin stays visually separate from the other sets.
 
 Role subjects remain consistent across both prompt sets: Merlin with a crystal

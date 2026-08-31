@@ -23,9 +23,16 @@ htmlcov/
 node_modules/
 frontend/node_modules/
 frontend/dist/
+frontend/src/generated/communityGameModules.ts
 coverage/
 *.log
 logs/
 
 # Locally generated document exports
 /output/
+
+# Local reference and image-generation workspaces
+/tmp/
+
+# Keep lossless documentation sources local; version optimized previews instead
+/docs/ui-previews/**/*.png

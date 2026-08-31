@@ -4,46 +4,94 @@ from typing import Any
 
 from backend.app.games.base import GameEngine
 
-from .models import ArcadePlayer, ArcadeRoom
+from .bots import ArcadeBotService
+from .models import ArcadePlayer, ArcadeRoom, ArcadeSpectator
 from .rooms import (
     ACTIVE_GAME_PHASES,
     DISCONNECT_FORFEIT_GRACE,
-    DRAW_GAMES,
     HOST_TRANSFER_GRACE,
     MAX_CHAT_LENGTH,
-    UNDO_GAMES,
+    can_undo_for_player,
+    game_supports_draw,
+    game_supports_score_request,
+    game_supports_undo,
     request_voter_ids,
 )
 
 
 def build_lobby_view(
-    rooms: list[ArcadeRoom], engines: dict[str, GameEngine]
+    rooms: list[ArcadeRoom],
+    engines: dict[str, GameEngine],
+    spectator_counts: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     return [
-        {
-            "roomCode": room.code,
-            "gameKey": room.game_key,
-            "gameName": engines[room.game_key].name,
-            "hostName": room.host.name,
-            "hostAvatarUrl": getattr(room.host, "avatar_url", None),
-            "playerCount": len(room.players),
-            "maxPlayers": engines[room.game_key].max_players,
-            "options": room.options,
-            "allowsGuests": room.options.get("allowGuests", True),
-            "statsEligible": room.stats_eligible,
-            "phase": room.phase,
-            "cleanupAvailable": room.cleanup_ready,
-            "allHumansOffline": room.all_humans_offline_since is not None,
-        }
+        build_lobby_room_view(
+            room,
+            engines[room.game_key],
+            spectator_count=(spectator_counts or {}).get(room.code, 0),
+        )
         for room in rooms
-        if room.cleanup_ready or (room.listed and room.phase == "lobby")
+        if room.cleanup_ready
+        or (
+            room.listed
+            and (
+                room.phase == "lobby"
+                or (
+                    room.phase != "finished"
+                    and room.options.get("allowSpectators", True)
+                )
+            )
+        )
     ]
+
+
+def build_lobby_room_view(
+    room: ArcadeRoom,
+    engine: GameEngine,
+    *,
+    spectator_count: int = 0,
+) -> dict[str, Any]:
+    watchable = (
+        room.phase not in {"lobby", "finished"}
+        and room.options.get("allowSpectators", True)
+    )
+    return {
+        "roomCode": room.code,
+        "roomName": room.name,
+        "gameKey": room.game_key,
+        "gameName": engine.name,
+        "hostName": room.host.name,
+        "hostAvatarUrl": getattr(room.host, "avatar_url", None),
+        "playerCount": len(room.players),
+        "maxPlayers": engine.max_players,
+        "players": [
+            {
+                "id": player.id,
+                "name": player.name,
+                "avatarUrl": getattr(player, "avatar_url", None),
+                "seat": player.seat,
+                "connected": player.connected,
+                "leftRoom": player.left_room,
+            }
+            for player in room.players
+            if not player.left_room
+        ],
+        "options": room.options,
+        "allowsGuests": room.options.get("allowGuests", True),
+        "statsEligible": room.stats_eligible,
+        "phase": room.phase,
+        "watchable": watchable,
+        "spectatorCount": spectator_count,
+        "cleanupAvailable": room.cleanup_ready,
+        "allHumansOffline": room.all_humans_offline_since is not None,
+    }
 
 
 def build_room_view(
     room: ArcadeRoom,
     viewer: ArcadePlayer,
     engine: GameEngine,
+    spectators: list[ArcadeSpectator] | None = None,
 ) -> dict[str, Any]:
     pending_request = room.pending_request
     requester = (
@@ -86,9 +134,22 @@ def build_room_view(
         else set()
     )
     end_table_voter_ids = request_voter_ids(room, engine, "end_table")
+    bot_difficulties = (
+        ArcadeBotService.difficulties(engine)
+        if ArcadeBotService.supports(engine)
+        else ()
+    )
+    difficulty_labels = {
+        "easy": "简单",
+        "normal": "普通",
+        "hard": "困难",
+        "douzero": "DouZero",
+    }
+    bot_availability = ArcadeBotService.availability(room, engine)
     return {
         "revision": room.revision,
         "roomCode": room.code,
+        "roomName": room.name,
         "gameKey": room.game_key,
         "gameName": engine.name,
         "options": room.options,
@@ -108,12 +169,22 @@ def build_room_view(
             "avatarUrl": getattr(viewer, "avatar_url", None),
             "isGuest": viewer.is_guest,
         },
+        "viewer": {
+            "mode": "player",
+            "id": viewer.id,
+            "accountId": viewer.account_id,
+            "name": viewer.name,
+            "avatarUrl": getattr(viewer, "avatar_url", None),
+            "isGuest": viewer.is_guest,
+            "targetPlayerId": viewer.id,
+        },
         "players": [
             {
                 "id": player.id,
                 "name": player.name,
                 "avatarUrl": getattr(player, "avatar_url", None),
                 "isBot": player.is_bot,
+                "botDifficulty": getattr(player, "bot_difficulty", None),
                 "isGuest": player.is_guest,
                 "seat": player.seat,
                 "connected": player.connected,
@@ -140,10 +211,36 @@ def build_room_view(
         "winner": room.winner,
         "winnerPlayerIds": room.winner_player_ids,
         "winReason": room.win_reason,
+        "ai": (
+            {
+                "difficulties": [
+                    {
+                        "key": difficulty,
+                        "label": difficulty_labels.get(
+                            difficulty, difficulty
+                        ),
+                    }
+                    for difficulty in bot_difficulties
+                ],
+                "defaultDifficulty": getattr(
+                    engine,
+                    "default_bot_difficulty",
+                    bot_difficulties[0],
+                ),
+            }
+            if bot_difficulties
+            else None
+        ),
         "actions": {
             "canStart": can_start,
             "canRestart": can_restart,
             "canAct": is_active_phase,
+            "canAddAiPlayer": (
+                room.phase == "lobby"
+                and viewer.id == room.host_id
+                and len(room.players) < engine.max_players
+                and bot_availability.available
+            ),
             "canKickPlayers": room.phase == "lobby" and viewer.id == room.host_id,
             "canDissolve": room.phase == "lobby" and viewer.id == room.host_id,
             "canEditRules": (
@@ -152,15 +249,20 @@ def build_room_view(
             ),
             "canRequestUndo": (
                 room.phase == "playing"
-                and room.game_key in UNDO_GAMES
+                and game_supports_undo(room.game_key)
                 and room.options.get("allowUndo", True)
-                and bool(room.undo_history)
+                and can_undo_for_player(room, viewer.id)
                 and pending_request is None
             ),
             "canRequestDraw": (
                 room.phase == "playing"
-                and room.game_key in DRAW_GAMES
+                and game_supports_draw(room.game_key)
                 and room.options.get("allowDraw", True)
+                and pending_request is None
+            ),
+            "canRequestScore": (
+                room.phase == "playing"
+                and game_supports_score_request(room.game_key)
                 and pending_request is None
             ),
             "canRequestEndTable": (
@@ -211,8 +313,63 @@ def build_room_view(
                 for message in room.chat_messages
             ],
         },
+        "spectators": _spectator_views(room, spectators or []),
         "game": engine.view(room, viewer),
     }
+
+
+def build_spectator_room_view(
+    room: ArcadeRoom,
+    target: ArcadePlayer,
+    spectator: ArcadeSpectator,
+    engine: GameEngine,
+    spectators: list[ArcadeSpectator] | None = None,
+) -> dict[str, Any]:
+    view = build_room_view(room, target, engine, spectators)
+    view["self"].pop("accountId", None)
+    view["viewer"] = {
+        "mode": "spectator",
+        "id": spectator.id,
+        "accountId": spectator.account_id,
+        "name": spectator.name,
+        "avatarUrl": spectator.avatar_url,
+        "isGuest": spectator.is_guest,
+        "targetPlayerId": target.id,
+    }
+    view["actions"] = {
+        action: False for action in view["actions"]
+    }
+    if view["request"] is not None:
+        view["request"] = {
+            **view["request"],
+            "isMine": False,
+            "hasApproved": False,
+            "canRespond": False,
+        }
+    return view
+
+
+def _spectator_views(
+    room: ArcadeRoom,
+    spectators: list[ArcadeSpectator],
+) -> list[dict[str, Any]]:
+    player_names = {player.id: player.name for player in room.players}
+    return [
+        {
+            "id": spectator.id,
+            "name": spectator.name,
+            "avatarUrl": spectator.avatar_url,
+            "isGuest": spectator.is_guest,
+            "targetPlayerId": spectator.target_player_id,
+            "targetPlayerName": player_names.get(
+                spectator.target_player_id, "已离场玩家"
+            ),
+        }
+        for spectator in sorted(
+            spectators,
+            key=lambda item: (item.name.casefold(), item.id),
+        )
+    ]
 
 
 def _player_avatar_url(room: ArcadeRoom, player_id: str) -> str | None:

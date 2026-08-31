@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Handshake, OctagonX, Undo2, X } from '@lucide/vue'
-import type { ArcadeGameRequest } from '../types/arcade'
+import { Handshake, OctagonX, Undo2 } from '@lucide/vue'
+import type {
+  ArcadeGameRequest,
+  ArcadeGameRequestKind,
+} from '../types/arcade'
+import ConfirmModal from './ui/ConfirmModal.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -20,16 +24,18 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{
-  request: [kind: 'undo' | 'draw' | 'end_table']
+  request: [kind: ArcadeGameRequestKind]
   resolve: [accept: boolean]
 }>()
 
 const showEndTableConfirmation = ref(false)
-const requestLabel = computed(() => ({
+const requestLabels: Record<ArcadeGameRequestKind, string> = {
   undo: '悔棋',
   draw: '和棋',
+  score: '点目',
   end_table: '结束本桌',
-}[props.request?.kind ?? 'undo']))
+}
+const requestLabel = computed(() => requestLabels[props.request?.kind ?? 'undo'])
 const approvalProgress = computed(() => {
   if (!props.request) return ''
   const approved = props.request.approvalCount ?? props.request.approvedPlayerIds?.length ?? 1
@@ -53,14 +59,14 @@ function requestEndTable() {
       </div>
       <div v-if="request.isMine" class="request-response-actions request-waiting-actions">
         <p>等待其他玩家确认</p>
-        <button type="button" :disabled="busy" @click="emit('resolve', false)">撤回申请</button>
+        <button type="button" data-ui-interaction="lift" :disabled="busy" @click="emit('resolve', false)">撤回申请</button>
       </div>
       <div v-else-if="request.hasApproved" class="request-response-actions request-waiting-actions">
         <p>你已同意，等待其他玩家</p>
       </div>
       <div v-else-if="request.canRespond !== false" class="request-response-actions">
-        <button type="button" :disabled="busy" @click="emit('resolve', false)">拒绝</button>
-        <button type="button" class="accept" :disabled="busy" @click="emit('resolve', true)">同意</button>
+        <button type="button" data-ui-interaction="lift" :disabled="busy" @click="emit('resolve', false)">拒绝</button>
+        <button type="button" class="accept" data-ui-interaction="lift" :disabled="busy" @click="emit('resolve', true)">同意</button>
       </div>
       <div v-else class="request-response-actions request-waiting-actions">
         <p>等待仍在本桌的玩家确认</p>
@@ -72,6 +78,7 @@ function requestEndTable() {
         <button
           v-if="canRequestUndo"
           type="button"
+          data-ui-interaction="lift"
           :disabled="busy"
           @click="emit('request', 'undo')"
         >
@@ -80,6 +87,7 @@ function requestEndTable() {
         <button
           v-if="canRequestDraw"
           type="button"
+          data-ui-interaction="lift"
           :disabled="busy"
           @click="emit('request', 'draw')"
         >
@@ -89,6 +97,7 @@ function requestEndTable() {
           v-if="canRequestEndTable"
           type="button"
           class="end-table-button"
+          data-ui-interaction="lift"
           :disabled="busy"
           @click="showEndTableConfirmation = true"
         >
@@ -98,34 +107,22 @@ function requestEndTable() {
     </template>
   </section>
 
-  <div
+  <ConfirmModal
     v-if="showEndTableConfirmation"
-    class="modal-backdrop"
-    @click.self="showEndTableConfirmation = false"
+    title="申请结束本桌？"
+    description="所有真人玩家同意后，本桌立即终止并返回等待房间；当前进度不会计入战绩。"
+    confirm-label="发起申请"
+    cancel-label="取消"
+    close-label="取消申请"
+    panel-class="end-table-modal"
+    tone="danger"
+    :busy="busy"
+    inline
+    @close="showEndTableConfirmation = false"
+    @confirm="requestEndTable"
   >
-    <section
-      class="modal-card end-table-modal"
-      role="dialog"
-      aria-modal="true"
-      aria-label="申请结束本桌"
-    >
-      <button
-        class="modal-close"
-        type="button"
-        aria-label="取消申请"
-        @click="showEndTableConfirmation = false"
-      >
-        <X :size="20" />
-      </button>
-      <OctagonX :size="28" />
-      <h2>申请结束本桌？</h2>
-      <p>所有真人玩家同意后，本桌立即终止并返回等待房间；当前进度不会计入战绩。</p>
-      <div class="end-table-modal-actions">
-        <button type="button" @click="showEndTableConfirmation = false">取消</button>
-        <button type="button" class="danger" :disabled="busy" @click="requestEndTable">发起申请</button>
-      </div>
-    </section>
-  </div>
+    <template #icon><OctagonX :size="28" /></template>
+  </ConfirmModal>
 </template>
 
 <style scoped>
@@ -133,20 +130,14 @@ function requestEndTable() {
 .match-request-panel > span { color: var(--muted); font-weight: 800; }
 .request-copy { display: grid; gap: 2px; }
 .request-copy span { color: var(--muted); }
-.request-copy small { color: var(--gold); }
+.request-copy small { color: var(--accent); }
 .request-actions,.request-response-actions { display: flex; align-items: center; gap: 8px; }
-.match-request-panel p { margin: 0; color: var(--gold); }
+.match-request-panel p { margin: 0; color: var(--accent); }
 .match-request-panel button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 38px; border: 1px solid var(--line); border-radius: 10px; padding: 0 11px; color: var(--text); background: transparent; font-weight: 800; }
 .request-waiting-actions { justify-content: flex-end; }
-.request-response-actions button.accept { border-color: color-mix(in srgb, var(--gold) 38%, var(--line)); color: var(--gold); background: color-mix(in srgb, var(--gold) 8%, transparent); }
+.request-response-actions button.accept { border-color: color-mix(in srgb, var(--accent) 38%, var(--line)); color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .match-request-panel .end-table-button { border-color: rgba(225, 114, 114, .3); color: #efaaa7; background: rgba(133, 47, 52, .12); }
-.end-table-modal { width: min(92vw, 460px); text-align: center; }
-.end-table-modal > svg { color: #efaaa7; }
-.end-table-modal h2 { margin: 12px 0 6px; }
-.end-table-modal p { color: var(--muted); line-height: 1.65; }
-.end-table-modal-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 18px; }
-.end-table-modal-actions button { min-height: 43px; border: 1px solid var(--line); border-radius: 11px; color: var(--text); background: transparent; font-weight: 850; }
-.end-table-modal-actions button.danger { border-color: rgba(225, 114, 114, .34); color: #f1b0b0; background: rgba(133, 47, 52, .18); }
+:global(.modal-card.end-table-modal) { width: min(92vw, 460px); text-align: center; }
 @media (max-width: 620px) {
   .match-request-panel { align-items: stretch; flex-direction: column; }
   .request-actions,.request-response-actions { display: grid; grid-template-columns: 1fr 1fr; }

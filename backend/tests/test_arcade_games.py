@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import random
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from backend.app.accounts import AccountStore
-from backend.app.arcade.models import ArcadePlayer, ArcadeRoom
+from backend.app.arcade.models import ArcadePlayer, ArcadeRoom, ArcadeSpectator
+from backend.app.arcade.bots import BotAction
 from backend.app.arcade.rooms import (
     ActiveRoomError,
     ArcadeRoomError,
@@ -15,8 +18,13 @@ from backend.app.arcade.rooms import (
 from backend.app.arcade.views import (
     build_lobby_view as build_arcade_lobby_view,
     build_room_view as build_arcade_room_view,
+    build_spectator_room_view,
 )
 from backend.app.games.base import GameRuleError
+from backend.app.games.definition import GameCapabilities, GameRecordQueryError
+from backend.app.games.builtin import (
+    BUILTIN_GAME_REGISTRATIONS,
+)
 from backend.app.games.doudizhu.engine import (
     Card,
     DoudizhuEngine,
@@ -30,9 +38,229 @@ from backend.app.games.gomoku import GomokuEngine
 from backend.app.games.hanoi import HanoiEngine
 from backend.app.games.junqi.engine import JunqiEngine, JunqiPiece, JunqiState
 from backend.app.games.reaction import ReactionEngine
-from backend.app.games.registry import build_engine_registry
+from backend.app.games.registry import (
+    GAME_REGISTRATIONS,
+    build_engine_registry,
+    game_registration,
+)
 from backend.app.games.xiangqi import XiangqiEngine
 from backend.app.games.xiangqi.engine import XiangqiState
+
+
+def test_builtin_game_catalog_matches_engine_registry() -> None:
+    official_engine_keys = {
+        definition.key
+        for definition in GAME_REGISTRATIONS
+        if definition.source == "official"
+    }
+
+    assert official_engine_keys == {
+        definition.key for definition in BUILTIN_GAME_REGISTRATIONS
+    }
+    assert official_engine_keys <= set(build_engine_registry())
+
+
+def test_all_registered_builtin_game_definitions_validate_their_engines() -> None:
+    for definition in BUILTIN_GAME_REGISTRATIONS:
+        engine = definition.create_engine()
+
+        assert engine.key == definition.key
+        assert engine.name == definition.catalog.name
+
+
+def test_scored_games_own_their_record_contract() -> None:
+    reaction = game_registration("reaction")
+    critical_crossing = game_registration("critical_crossing")
+    deep_shaft = game_registration("deep_shaft")
+    minesweeper = game_registration("minesweeper")
+    tetris = game_registration("tetris")
+    chess = game_registration("chess")
+
+    assert reaction is not None
+    assert reaction.records.score_kind == "time_trial"
+    assert critical_crossing is not None
+    assert critical_crossing.records.score_kind == "outcome"
+    assert critical_crossing.records.match_mode(
+        {"state": {"difficulty": "10s"}}
+    ) == "10s"
+    assert deep_shaft is not None
+    assert deep_shaft.records.score_kind == "high_score"
+    assert minesweeper is not None
+    assert minesweeper.records.match_mode(
+        {"state": {"difficulty": "expert"}}
+    ) == "expert"
+    assert tetris is not None
+    assert tetris.records.match_mode(
+        {"options": {"challengeMode": "timed", "durationSeconds": 300}}
+    ) == "timed_300"
+    assert chess is not None
+    assert chess.records.score_kind == "outcome"
+    assert chess.records.match_mode({}) == "standard"
+
+
+def test_filtered_records_own_their_query_contract() -> None:
+    avalon = game_registration("avalon")
+    minesweeper = game_registration("minesweeper")
+    critical_crossing = game_registration("critical_crossing")
+    tetris = game_registration("tetris")
+    chess = game_registration("chess")
+
+    assert avalon is not None
+    avalon.records.validate_query("standard", None)
+    avalon.records.validate_query("court_undercurrent", "shadow_merlin")
+    with pytest.raises(GameRecordQueryError, match="王庭暗流统计分组不正确"):
+        avalon.records.validate_query("standard", "shadow_merlin")
+
+    assert minesweeper is not None
+    minesweeper.records.validate_query("expert", None)
+    with pytest.raises(GameRecordQueryError, match="游戏模式或难度不正确"):
+        minesweeper.records.validate_query("timed_60", None)
+
+    assert critical_crossing is not None
+    critical_crossing.records.validate_query("8s", None)
+    with pytest.raises(GameRecordQueryError, match="游戏模式或难度不正确"):
+        critical_crossing.records.validate_query("3s", None)
+
+    assert tetris is not None
+    tetris.records.validate_query("timed_300", None)
+    assert chess is not None
+    with pytest.raises(GameRecordQueryError, match="游戏模式或难度不正确"):
+        chess.records.validate_query("standard", None)
+
+
+def test_avalon_record_variants_own_their_storage_selectors() -> None:
+    avalon = game_registration("avalon")
+
+    assert avalon is not None
+    classic = avalon.records.variant_selector("classic")
+    shadow_merlin = avalon.records.variant_selector("shadow_merlin")
+    assert (
+        classic.details_key,
+        classic.value,
+        classic.include_missing,
+    ) == ("shadowMerlinEnabled", False, True)
+    assert (
+        shadow_merlin.details_key,
+        shadow_merlin.value,
+        shadow_merlin.include_missing,
+    ) == ("shadowMerlinEnabled", True, False)
+
+
+def test_social_table_games_preserve_their_shared_capability_contract() -> None:
+    expected = {
+        "departed_suspicion": GameCapabilities(),
+        "doudizhu": GameCapabilities(ai=True),
+        "monopoly": GameCapabilities(),
+        "pixel_push": GameCapabilities(first_player=False),
+        "poker": GameCapabilities(first_player=False),
+        "one_night_werewolf": GameCapabilities(first_player=False),
+        "avalon": GameCapabilities(
+            first_player=False,
+            replay=True,
+            ai=True,
+        ),
+    }
+
+    for game_key, capabilities in expected.items():
+        definition = game_registration(game_key)
+
+        assert definition is not None
+        assert definition.capabilities == capabilities
+
+
+@pytest.mark.parametrize(
+    (
+        "game_key",
+        "undo_actions",
+        "supports_draw",
+        "supports_score",
+        "supports_ai",
+    ),
+    (
+        ("gomoku", {"place", "pass"}, True, False, False),
+        ("xiangqi", {"move"}, True, False, True),
+        ("chess", {"move"}, True, False, False),
+        ("go", {"place", "pass"}, True, True, True),
+        ("junqi", set(), False, False, False),
+    ),
+)
+def test_board_games_use_builtin_game_definitions(
+    game_key: str,
+    undo_actions: set[str],
+    supports_draw: bool,
+    supports_score: bool,
+    supports_ai: bool,
+) -> None:
+    definition = game_registration(game_key)
+
+    assert definition is not None
+    assert definition.catalog.players == "2 人"
+    assert definition.capabilities.undo_actions == frozenset(undo_actions)
+    assert definition.capabilities.draw_requests is supports_draw
+    assert definition.capabilities.score_requests is supports_score
+    assert definition.capabilities.spectators is True
+    assert definition.capabilities.ai is supports_ai
+    assert definition.create_engine().key == game_key
+
+
+def test_builtin_capabilities_drive_shared_room_options() -> None:
+    manager = ArcadeRoomManager(build_engine_registry())
+
+    poker_room, _, _ = manager.create_room(
+        "poker",
+        "牌手",
+        "poker-account",
+        {"firstPlayer": "host", "allowSpectators": True},
+    )
+    doudizhu_room, _, _ = manager.create_room(
+        "doudizhu",
+        "地主",
+        "doudizhu-account",
+        {"firstPlayer": "host"},
+    )
+    reaction_room, _, _ = manager.create_room(
+        "reaction",
+        "挑战者",
+        "reaction-account",
+        {"allowSpectators": True},
+    )
+
+    assert "firstPlayer" not in poker_room.options
+    assert poker_room.options["allowSpectators"] is True
+    assert doudizhu_room.options["firstPlayer"] == "host"
+    assert reaction_room.options["allowSpectators"] is True
+
+
+def test_every_enabled_game_can_render_an_exact_player_spectator_view() -> None:
+    engines = build_engine_registry()
+    manager = ArcadeRoomManager(engines)
+
+    for game_key, engine in engines.items():
+        room, target, _ = manager.create_room(
+            game_key,
+            "视角玩家",
+            f"target-{game_key}",
+        )
+        spectator = ArcadeSpectator(
+            id=f"spectator-{game_key}",
+            account_id=f"spectator-account-{game_key}",
+            name="观众",
+            target_player_id=target.id,
+        )
+
+        view = build_spectator_room_view(
+            room,
+            target,
+            spectator,
+            engine,
+            [spectator],
+        )
+
+        assert view["game"] == engine.view(room, target)
+        assert view["self"]["id"] == target.id
+        assert view["viewer"]["mode"] == "spectator"
+        assert view["viewer"]["targetPlayerId"] == target.id
+        assert not any(view["actions"].values())
 
 
 def make_room(
@@ -433,6 +661,36 @@ def test_go_two_passes_enter_scoring_and_both_players_confirm_result() -> None:
     assert room.winner == "white"
 
 
+def test_go_score_request_needs_opponent_agreement_before_scoring() -> None:
+    manager = ArcadeRoomManager(build_engine_registry())
+    room, host, _ = manager.create_room("go", "甲", "account-1")
+    manager.join_room(room.code, "go", "乙", "account-2")
+    manager.start(room, host.id)
+    opponent = next(player for player in room.players if player.id != host.id)
+
+    host_view = build_arcade_room_view(room, host, manager.engines["go"])
+    assert host_view["actions"]["canRequestScore"] is True
+
+    manager.request_game_action(room, host.id, "score")
+
+    assert room.phase == "playing"
+    assert room.pending_request is not None
+    assert room.pending_request.kind == "score"
+    opponent_view = build_arcade_room_view(
+        room,
+        opponent,
+        manager.engines["go"],
+    )
+    assert opponent_view["request"]["kind"] == "score"
+    assert opponent_view["request"]["canRespond"] is True
+
+    manager.resolve_game_request(room, opponent.id, True)
+
+    assert room.pending_request is None
+    assert room.phase == "scoring"
+    assert room.state.score_confirmed_player_ids == []
+
+
 def test_go_supports_small_boards_and_zero_komi_draws() -> None:
     engine = GoEngine()
     room = make_room(engine, 2, {"boardSize": 9, "komi": 0.0})
@@ -448,6 +706,43 @@ def test_go_supports_small_boards_and_zero_komi_draws() -> None:
     assert room.state.score["black"] == 0.0
     assert room.state.score["white"] == 0.0
     assert room.state.score["neutralPoints"] == 81
+
+
+@pytest.mark.parametrize("handicap", [2, 3, 6, 9])
+def test_go_handicap_places_white_stones_and_gives_black_to_giver(
+    handicap: int,
+) -> None:
+    engine = GoEngine()
+    room = make_room(
+        engine,
+        2,
+        {
+            "boardSize": 19,
+            "komi": 0.0,
+            "handicap": handicap,
+            "handicapGiver": "host",
+        },
+    )
+
+    assert sum(cell == 2 for row in room.state.board for cell in row) == handicap
+    assert room.state.seat_stones == [1, 2]
+    assert room.state.turn_seat == room.host.seat
+    assert engine.view(room, room.host)["colors"] == {
+        room.players[0].id: "black",
+        room.players[1].id: "white",
+    }
+
+
+def test_go_handicap_requires_nineteen_lines_and_forces_zero_komi() -> None:
+    engine = GoEngine()
+
+    assert engine.room_options(
+        {"boardSize": 19, "komi": 7.5, "handicap": 6}
+    )["komi"] == 0.0
+    with pytest.raises(GameRuleError, match="只适用于 19 路"):
+        engine.room_options({"boardSize": 13, "handicap": 2})
+    with pytest.raises(GameRuleError, match="房主或对手"):
+        engine.room_options({"handicapGiver": "random"})
 
 
 def test_go_dead_stone_changes_reset_confirmation_and_affect_score() -> None:
@@ -563,6 +858,59 @@ def test_xiangqi_validates_piece_ownership_and_turns() -> None:
     assert room.state.turn_color == "red"
 
 
+def test_xiangqi_validates_capture_hint_room_option() -> None:
+    engine = XiangqiEngine()
+
+    assert engine.room_options({}) == {
+        "captureHintsEnabled": True,
+        "handicap": "none",
+        "handicapGiver": "host",
+    }
+    assert engine.room_options({"captureHintsEnabled": False}) == {
+        "captureHintsEnabled": False,
+        "handicap": "none",
+        "handicapGiver": "host",
+    }
+    with pytest.raises(GameRuleError, match="吃子提醒设置格式不正确"):
+        engine.room_options({"captureHintsEnabled": "yes"})
+
+
+@pytest.mark.parametrize(
+    ("handicap", "missing"),
+    [
+        ("cannon", {(7, 7)}),
+        ("horse", {(9, 7)}),
+        ("rook", {(9, 8)}),
+        (
+            "nine",
+            {
+                (6, 0), (6, 2), (6, 4), (6, 6), (6, 8),
+                (9, 2), (9, 3), (9, 5), (9, 6),
+            },
+        ),
+    ],
+)
+def test_xiangqi_handicap_removes_red_pieces_and_giver_stays_red(
+    handicap: str,
+    missing: set[tuple[int, int]],
+) -> None:
+    engine = XiangqiEngine()
+    room = make_room(
+        engine,
+        2,
+        {"handicap": handicap, "handicapGiver": "host"},
+    )
+
+    assert all(room.state.board[row][column] is None for row, column in missing)
+    assert room.state.seat_colors[room.host.seat] == "red"
+    assert room.state.turn_color == "red"
+
+
+def test_xiangqi_handicap_rejects_random_giver() -> None:
+    with pytest.raises(GameRuleError, match="房主或对手"):
+        XiangqiEngine().room_options({"handicapGiver": "random"})
+
+
 @pytest.mark.parametrize(
     ("piece", "source", "target", "blocker", "expected"),
     [
@@ -652,6 +1000,88 @@ def test_xiangqi_view_exposes_legal_moves_history_and_captures() -> None:
     assert room.state.captured_pieces[-1]["piece"] == "bP"
 
 
+def test_xiangqi_capture_hints_distinguish_protected_targets() -> None:
+    engine = XiangqiEngine()
+    room = make_room(engine, 2)
+
+    def capture_hint(board: list[list[str | None]]) -> dict[str, Any]:
+        room.state.board = board
+        return next(
+            move
+            for move in engine.view(room, room.players[0])["legalMoves"]
+            if move["fromRow"] == 5
+            and move["fromColumn"] == 0
+            and move["toRow"] == 5
+            and move["toColumn"] == 4
+        )
+
+    unprotected = [[None] * 9 for _ in range(10)]
+    unprotected[0][4] = "bK"
+    unprotected[5][0] = "rR"
+    unprotected[5][4] = "bP"
+    unprotected[9][4] = "rK"
+    assert capture_hint(unprotected).get("destinationAttacked", False) is False
+
+    protected = [row[:] for row in unprotected]
+    protected[4][4] = "bR"
+    assert capture_hint(protected)["destinationAttacked"] is True
+
+
+def test_xiangqi_move_hints_distinguish_rooted_destinations() -> None:
+    engine = XiangqiEngine()
+    room = make_room(engine, 2)
+
+    def move_hint(board: list[list[str | None]]) -> dict[str, Any]:
+        room.state.board = board
+        return next(
+            move
+            for move in engine.view(room, room.players[0])["legalMoves"]
+            if move["fromRow"] == 5
+            and move["fromColumn"] == 0
+            and move["toRow"] == 5
+            and move["toColumn"] == 1
+        )
+
+    unrooted = [[None] * 9 for _ in range(10)]
+    unrooted[0][1] = "bR"
+    unrooted[0][4] = "bK"
+    unrooted[5][0] = "rR"
+    unrooted[5][4] = "rP"
+    unrooted[9][4] = "rK"
+    assert move_hint(unrooted) == {
+        "fromRow": 5,
+        "fromColumn": 0,
+        "toRow": 5,
+        "toColumn": 1,
+        "destinationAttacked": True,
+        "destinationProtected": False,
+    }
+
+    rooted = [row[:] for row in unrooted]
+    rooted[9][1] = "rR"
+    assert move_hint(rooted)["destinationAttacked"] is True
+    assert move_hint(rooted)["destinationProtected"] is True
+
+
+def test_xiangqi_view_marks_hanging_pieces_for_both_sides() -> None:
+    engine = XiangqiEngine()
+    room = make_room(engine, 2)
+    board = [[None] * 9 for _ in range(10)]
+    board[0][4] = "bK"
+    board[4][6] = "rP"
+    board[4][8] = "bR"
+    board[5][0] = "rR"
+    board[5][2] = "bP"
+    board[5][4] = "rA"
+    board[9][4] = "rK"
+    room.state.board = board
+
+    assert engine.view(room, room.players[0])["hangingPieces"] == [
+        {"row": 4, "column": 6},
+        {"row": 5, "column": 2},
+    ]
+
+
 def test_xiangqi_identifies_checkmate_and_stalemate_positions() -> None:
     engine = XiangqiEngine()
     checkmate = [[None] * 9 for _ in range(10)]
@@ -710,15 +1140,24 @@ def test_doudizhu_classifies_and_compares_major_patterns() -> None:
     assert classify_cards(cards(3, 3, 4, 4, 5, 5)).kind == "pair_straight"
     assert classify_cards(cards(3, 3, 3, 4, 4, 4)).kind == "airplane"
     assert classify_cards(cards(3, 3, 3, 4, 4, 4, 7, 8)).kind == "airplane_single"
+    assert classify_cards(cards(3, 3, 3, 4, 4, 4, 7, 7)).kind == "airplane_single"
+    assert (
+        classify_cards(cards(4, 5, 5, 5, 6, 6, 6, 7, 7, 7, 9, 9)).kind
+        == "airplane_single"
+    )
     assert classify_cards(cards(3, 3, 3, 4, 4, 4, 7, 7, 8, 8)).kind == "airplane_pair"
     assert classify_cards(cards(6, 6, 6, 6, 8, 9)).kind == "four_two_single"
+    assert classify_cards(cards(6, 6, 6, 6, 8, 8)).kind == "four_two_single"
+    assert classify_cards(cards(6, 6, 6, 6, 8, 8, 9, 9)).kind == "four_two_pair"
     assert beats(classify_cards(cards(8, 8, 8, 8)), classify_cards(cards(14)))
     with pytest.raises(GameRuleError, match="有效牌型"):
         classify_cards(cards(3, 3, 4))
     with pytest.raises(GameRuleError, match="有效牌型"):
-        classify_cards(cards(3, 3, 3, 4, 4, 4, 7, 7))
+        classify_cards(cards(3, 3, 3, 3, 4, 4, 4, 4))
     with pytest.raises(GameRuleError, match="有效牌型"):
-        classify_cards(cards(6, 6, 6, 6, 8, 8))
+        classify_cards(cards(3, 3, 3, 4, 4, 4, 7, 7, 7, 7))
+    with pytest.raises(GameRuleError, match="有效牌型"):
+        classify_cards(cards(6, 6, 6, 6, 8, 8, 8, 8))
 
 
 def test_doudizhu_laizi_supports_soft_hard_and_pure_wild_bombs() -> None:
@@ -740,6 +1179,7 @@ def test_doudizhu_call_rob_assigns_landlord_and_settles_spring() -> None:
     engine.act(room, room.players[0], "bid", {"decision": "call"})
     engine.act(room, room.players[1], "bid", {"decision": "rob"})
     engine.act(room, room.players[2], "bid", {"decision": "pass"})
+    engine.act(room, room.players[0], "bid", {"decision": "pass"})
 
     assert room.phase == "playing"
     assert room.state.landlord_seat == 1
@@ -761,20 +1201,79 @@ def test_doudizhu_call_rob_assigns_landlord_and_settles_spring() -> None:
     assert room.state.scores == {0: -4, 1: 8, 2: -4}
 
 
-def test_doudizhu_late_caller_still_gives_both_opponents_a_rob_turn() -> None:
+@pytest.mark.parametrize("landlord_seat", [0, 1, 2])
+def test_doudizhu_turn_order_is_clockwise_for_every_landlord_seat(
+    landlord_seat: int,
+) -> None:
+    engine = DoudizhuEngine(random.Random(7))
+    room = make_room(engine, 3)
+    engine._assign_landlord(room, landlord_seat)
+    play_order = [(landlord_seat + offset) % 3 for offset in range(3)]
+
+    for rank, seat in zip((3, 4, 5), play_order):
+        room.state.hands[seat] = cards(rank, 15)
+        card_id = room.state.hands[seat][0].id
+        engine.act(room, room.players[seat], "play", {"cardIds": [card_id]})
+
+    assert room.state.current_seat == landlord_seat
+
+
+def test_doudizhu_player_who_declined_call_cannot_rob() -> None:
     engine = DoudizhuEngine(random.Random(13))
     room = make_room(engine, 3)
 
     engine.act(room, room.players[0], "bid", {"decision": "pass"})
     engine.act(room, room.players[1], "bid", {"decision": "call"})
+    assert room.phase == "bidding"
+    assert room.state.current_bidder == 2
+
+    with pytest.raises(GameRuleError, match="还没有轮到你抢地主"):
+        engine.act(room, room.players[0], "bid", {"decision": "rob"})
+
+    engine.act(room, room.players[2], "bid", {"decision": "rob"})
+    assert room.phase == "bidding"
+    assert room.state.current_bidder == 1
+
+    with pytest.raises(GameRuleError, match="还没有轮到你抢地主"):
+        engine.act(room, room.players[0], "bid", {"decision": "rob"})
+
+    engine.act(room, room.players[1], "bid", {"decision": "pass"})
+
+    assert room.phase == "playing"
+    assert room.state.landlord_seat == 2
+    assert room.state.multiplier == 2
+
+
+def test_doudizhu_caller_can_rob_back_after_an_opponent_robs() -> None:
+    engine = DoudizhuEngine(random.Random(19))
+    room = make_room(engine, 3)
+
+    engine.act(room, room.players[0], "bid", {"decision": "call"})
+    engine.act(room, room.players[1], "bid", {"decision": "rob"})
     engine.act(room, room.players[2], "bid", {"decision": "pass"})
+
     assert room.phase == "bidding"
     assert room.state.current_bidder == 0
+
     engine.act(room, room.players[0], "bid", {"decision": "rob"})
 
     assert room.phase == "playing"
     assert room.state.landlord_seat == 0
-    assert room.state.multiplier == 2
+    assert room.state.multiplier == 4
+
+
+def test_doudizhu_last_caller_becomes_landlord_without_a_rob_turn() -> None:
+    engine = DoudizhuEngine(random.Random(17))
+    room = make_room(engine, 3)
+
+    engine.act(room, room.players[0], "bid", {"decision": "pass"})
+    engine.act(room, room.players[1], "bid", {"decision": "pass"})
+    engine.act(room, room.players[2], "bid", {"decision": "call"})
+
+    assert room.phase == "playing"
+    assert room.state.landlord_seat == 2
+    assert len(room.state.hands[2]) == 20
+    assert room.state.multiplier == 1
 
 
 def test_doudizhu_bomb_and_anti_spring_double_the_score() -> None:
@@ -895,16 +1394,104 @@ def test_doudizhu_laizi_and_no_shuffle_variants_are_applied() -> None:
     assert dealt_ids == {card.id for card in create_deck()}
 
 
-def test_doudizhu_counter_excludes_played_cards_and_the_viewers_hand() -> None:
+def test_doudizhu_bidding_view_includes_the_viewers_hand() -> None:
     engine = DoudizhuEngine(random.Random(17))
     room = make_room(engine, 3)
-    room.state.played_cards = cards(3)
-    room.state.hands[0] = cards(3, 4)
 
-    counter = engine.view(room, room.players[0])["remainingRanks"]
+    view = engine.view(room, room.players[0])
 
-    assert counter["3"] == 2
-    assert counter["4"] == 3
+    assert room.phase == "bidding"
+    assert len(view["hand"]) == 17
+    hand_ids = [card["id"] for card in view["hand"]]
+    assert set(hand_ids) == {
+        card.id for card in room.state.hands[0]
+    }
+    assert view["dealOrder"] == room.state.opening_deal_card_ids[0]
+    assert set(view["dealOrder"]) == set(hand_ids)
+    assert view["dealOrder"] != hand_ids
+    assert "remainingRanks" not in view
+
+
+def test_doudizhu_players_can_reveal_their_remaining_hand_at_any_time() -> None:
+    engine = DoudizhuEngine(random.Random(23))
+    room = make_room(engine, 3)
+
+    assert engine.view(room, room.players[1])["revealedHands"] == {}
+
+    engine.act(room, room.players[0], "reveal_hand", {})
+    bidding_view = engine.view(room, room.players[1])
+    assert len(bidding_view["revealedHands"][room.players[0].id]) == 17
+    assert (
+        bidding_view["revealedDealOrders"][room.players[0].id]
+        == room.state.opening_deal_card_ids[0]
+    )
+    assert bidding_view["history"][-1] == {
+        "type": "reveal",
+        "seat": 0,
+        "playerId": room.players[0].id,
+        "playerName": room.players[0].name,
+    }
+    with pytest.raises(GameRuleError, match="已经明牌"):
+        engine.act(room, room.players[0], "reveal_hand", {})
+
+    engine.act(room, room.players[0], "bid", {"decision": "call"})
+    engine.act(room, room.players[1], "bid", {"decision": "pass"})
+    engine.act(room, room.players[2], "bid", {"decision": "pass"})
+    engine.act(room, room.players[2], "reveal_hand", {})
+
+    playing_view = engine.view(room, room.players[1])
+    assert set(playing_view["revealedHands"]) == {
+        room.players[0].id,
+        room.players[2].id,
+    }
+    assert len(playing_view["revealedHands"][room.players[0].id]) == 20
+    assert len(playing_view["revealedHands"][room.players[2].id]) == 17
+    assert len(playing_view["revealedDealOrders"][room.players[0].id]) == 17
+    assert len(playing_view["revealedDealOrders"][room.players[2].id]) == 17
+
+    card_id = room.state.hands[0][0].id
+    engine.act(room, room.players[0], "play", {"cardIds": [card_id]})
+    updated_view = engine.view(room, room.players[1])
+    assert len(updated_view["revealedHands"][room.players[0].id]) == 19
+
+
+def test_doudizhu_redeal_advances_the_presentation_deal_number() -> None:
+    engine = DoudizhuEngine(random.Random(29))
+    room = make_room(engine, 3)
+
+    assert engine.view(room, room.players[0])["dealNumber"] == 1
+    for player in room.players:
+        engine.act(room, player, "bid", {"decision": "pass"})
+
+    assert engine.view(room, room.players[0])["dealNumber"] == 2
+
+
+def test_doudizhu_repairs_a_restored_legacy_room() -> None:
+    engine = DoudizhuEngine(random.Random(31))
+    room = make_room(engine, 3)
+    del room.state.deal_number
+    del room.state.revealed_seats
+    del room.state.opening_deal_card_ids
+    room.state.bids = [
+        {"seat": 0, "decision": "pass"},
+        {"seat": 1, "decision": "call"},
+        {"seat": 2, "decision": "pass"},
+    ]
+    room.state.landlord_candidate_seat = 1
+    room.state.current_bidder = 0
+
+    engine.repair_restored_room(room)
+
+    assert room.state.deal_number == 1
+    assert room.state.revealed_seats == []
+    assert set(room.state.opening_deal_card_ids) == {0, 1, 2}
+    assert all(
+        len(order) == 17
+        for order in room.state.opening_deal_card_ids.values()
+    )
+    assert room.phase == "playing"
+    assert room.state.landlord_seat == 1
+    assert len(room.state.hands[1]) == 20
 
 
 def test_doudizhu_completes_a_full_deal_through_legal_play() -> None:
@@ -1086,6 +1673,40 @@ def test_finished_room_leave_does_not_offer_resume() -> None:
     assert room.phase == "lobby"
 
 
+def test_created_room_has_a_normalized_public_name() -> None:
+    manager = ArcadeRoomManager(build_engine_registry())
+    room, host, _ = manager.create_room(
+        "gomoku",
+        "甲",
+        "account-1",
+        room_name="  周末   棋社  ",
+    )
+
+    assert room.name == "周末 棋社"
+    lobby = build_arcade_lobby_view([room], manager.engines)
+    view = build_arcade_room_view(room, host, manager.engines["gomoku"])
+    assert lobby[0]["roomName"] == "周末 棋社"
+    assert view["roomName"] == "周末 棋社"
+
+
+def test_created_room_uses_host_name_when_custom_name_is_blank() -> None:
+    manager = ArcadeRoomManager(build_engine_registry())
+    room, _, _ = manager.create_room(
+        "gomoku", "甲", "account-1", room_name="   "
+    )
+
+    assert room.name == "甲的房间"
+
+
+def test_room_name_is_limited_to_twenty_characters() -> None:
+    manager = ArcadeRoomManager(build_engine_registry())
+
+    with pytest.raises(ArcadeRoomError, match="房间名称最多 20 个字符"):
+        manager.create_room(
+            "gomoku", "甲", "account-1", room_name="房" * 21
+        )
+
+
 def test_active_solo_abandon_removes_room_and_releases_account() -> None:
     manager = ArcadeRoomManager(build_engine_registry())
     room, player, _ = manager.create_room(
@@ -1182,6 +1803,7 @@ def test_arcade_room_requires_manual_cleanup_after_ten_offline_minutes() -> None
     [
         ("gomoku", {}),
         ("xiangqi", {}),
+        ("chess", {}),
         ("go", {}),
         ("junqi", {"mode": "dark"}),
     ],
@@ -1520,6 +2142,130 @@ def test_rematch_waits_for_every_player_and_rotates_sides() -> None:
     assert room.rematch_ready_ids == set()
 
 
+@pytest.mark.parametrize(
+    (
+        "game_key",
+        "handicap",
+        "handicap_giver",
+        "color_key",
+        "giver_color",
+    ),
+    [
+        ("xiangqi", "horse", "host", "seat_colors", "red"),
+        ("xiangqi", "horse", "opponent", "seat_colors", "red"),
+        ("go", 3, "host", "seat_stones", 1),
+        ("go", 3, "opponent", "seat_stones", 1),
+    ],
+)
+def test_handicap_giver_identity_survives_rematch_seat_rotation(
+    game_key: str,
+    handicap: str | int,
+    handicap_giver: str,
+    color_key: str,
+    giver_color: str | int,
+) -> None:
+    manager = ArcadeRoomManager(build_engine_registry())
+    room, host, _ = manager.create_room(
+        game_key,
+        "甲",
+        "account-1",
+        {
+            "firstPlayer": "host",
+            "handicap": handicap,
+            "handicapGiver": handicap_giver,
+        },
+    )
+    _, opponent, _ = manager.join_room(
+        room.code, game_key, "乙", "account-2"
+    )
+    manager.start(room, host.id)
+    giver = host if handicap_giver == "host" else opponent
+    first_seat = giver.seat
+    manager.act(room, opponent.id, "resign", {})
+    manager.restart(room, host.id)
+    manager.restart(room, opponent.id)
+
+    assert giver.seat != first_seat
+    assert getattr(room.state, color_key)[giver.seat] == giver_color
+
+
+@pytest.mark.parametrize("game_key", ["xiangqi", "go"])
+def test_ai_immediately_accepts_undo_and_rewinds_its_reply_too(
+    game_key: str,
+) -> None:
+    engine = XiangqiEngine() if game_key == "xiangqi" else GoEngine()
+    engine.bot_strategy.client = SimpleNamespace(configured=True)
+    manager = ArcadeRoomManager({engine.key: engine})
+    room, host, _ = manager.create_room(
+        engine.key,
+        "房主",
+        "account-host",
+        {"firstPlayer": "host", "allowUndo": True},
+    )
+    bot = manager.add_ai_player(room, host.id)
+    manager.start(room, host.id)
+
+    if game_key == "xiangqi":
+        manager.act(
+            room,
+            host.id,
+            "move",
+            {"fromRow": 6, "fromColumn": 0, "toRow": 5, "toColumn": 0},
+        )
+        bot_action = BotAction(
+            bot.id,
+            "move",
+            {"fromRow": 3, "fromColumn": 0, "toRow": 4, "toColumn": 0},
+        )
+    else:
+        manager.act(room, host.id, "place", {"row": 3, "column": 3})
+        bot_action = BotAction(
+            bot.id,
+            "place",
+            {"row": 3, "column": 4},
+        )
+    manager.apply_bot_action(room, bot_action)
+
+    assert manager.request_game_action(room, host.id, "undo") is False
+    assert room.pending_request is None
+    assert room.state.move_count == 0
+    if game_key == "xiangqi":
+        assert room.state.board[6][0] == "rP"
+        assert room.state.board[3][0] == "bP"
+    else:
+        assert room.state.board[3][3] == 0
+        assert room.state.board[3][4] == 0
+    assert room.undo_history == []
+
+
+def test_ai_undo_while_thinking_rewinds_the_human_move() -> None:
+    engine = XiangqiEngine()
+    engine.bot_strategy.client = SimpleNamespace(configured=True)
+    manager = ArcadeRoomManager({engine.key: engine})
+    room, host, _ = manager.create_room(
+        engine.key,
+        "房主",
+        "account-host",
+        {"firstPlayer": "host", "allowUndo": True},
+    )
+    manager.add_ai_player(room, host.id)
+    manager.start(room, host.id)
+    manager.act(
+        room,
+        host.id,
+        "move",
+        {"fromRow": 6, "fromColumn": 0, "toRow": 5, "toColumn": 0},
+    )
+
+    revision_before_undo = room.revision
+    manager.request_game_action(room, host.id, "undo")
+
+    assert room.revision > revision_before_undo
+    assert room.state.move_count == 0
+    assert room.state.board[6][0] == "rP"
+    assert room.undo_history == []
+
+
 def test_gomoku_players_can_accept_undo_and_draw_requests() -> None:
     manager = ArcadeRoomManager(build_engine_registry())
     room, host, _ = manager.create_room("gomoku", "甲", "account-1")
@@ -1609,7 +2355,7 @@ def test_solo_game_cannot_request_end_table() -> None:
 
 @pytest.mark.parametrize(
     "game_key",
-    ["avalon", "gomoku", "xiangqi", "go", "poker", "doudizhu", "junqi"],
+    ["avalon", "gomoku", "xiangqi", "chess", "go", "poker", "doudizhu", "junqi", "pixel_push", "monopoly"],
 )
 def test_every_multiplayer_game_can_end_the_table_by_unanimous_request(
     game_key: str,
@@ -1827,7 +2573,7 @@ def test_hanoi_room_is_private_single_player_room() -> None:
     )
 
     assert room.listed is False
-    assert room.options == {"discCount": 6}
+    assert room.options == {"discCount": 6, "allowSpectators": True}
     manager.start(room, host.id)
     assert room.phase == "playing"
     assert room.state.disc_count == 6

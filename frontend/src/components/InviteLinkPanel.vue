@@ -56,12 +56,12 @@ async function shareInviteLink() {
       />
     </label>
     <div class="invite-link-actions">
-      <button type="button" @click="copyInviteLink">
+      <button type="button" data-ui-interaction="lift" @click="copyInviteLink">
         <Check v-if="copyStatus === 'copied'" :size="17" />
         <Copy v-else :size="17" />
         {{ copyStatus === 'copied' ? '已复制' : copyStatus === 'failed' ? '复制失败' : '复制邀请链接' }}
       </button>
-      <button v-if="canShare" type="button" @click="shareInviteLink">
+      <button v-if="canShare" type="button" data-ui-interaction="lift" @click="shareInviteLink">
         <Share2 :size="17" />
         分享
       </button>
@@ -92,7 +92,7 @@ async function shareInviteLink() {
 
 .invite-link-field svg {
   flex: 0 0 auto;
-  color: var(--gold);
+  color: var(--accent);
 }
 
 .invite-link-field input {
@@ -119,11 +119,11 @@ async function shareInviteLink() {
   justify-content: center;
   gap: 7px;
   min-height: 42px;
-  border: 1px solid color-mix(in srgb, var(--gold) 28%, var(--line));
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
   border-radius: 12px;
   padding: 0 14px;
-  color: var(--gold);
-  background: color-mix(in srgb, var(--gold) 9%, var(--surface-inset));
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface-inset));
   font: inherit;
   font-size: 11px;
   cursor: pointer;
