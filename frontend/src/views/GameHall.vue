@@ -14,6 +14,7 @@ import {
   UserRound,
 } from '@lucide/vue'
 import type { AccountProfile } from '../account'
+import { BOARD_GAME_PLUGINS } from '../boardGamePlugins'
 import { GAME_CATALOG, gameCatalogItem } from '../gameCatalog'
 import type { ArcadeLobbyRoom, GameCatalogItem } from '../types/arcade'
 import { useArcadeStore } from '../stores/arcade'
@@ -33,6 +34,7 @@ const emit = defineEmits<{
   logout: []
   settings: []
   select: [game: GameCatalogItem]
+  openBoardGames: []
   openRoom: [payload: { gameKey: ArcadeLobbyRoom['gameKey']; roomCode: string }]
   resumeRoom: []
 }>()
@@ -44,6 +46,7 @@ const categoryBrowser = ref<InstanceType<typeof GameCategoryBrowser> | null>(nul
 const roomsSection = ref<HTMLElement | null>(null)
 
 const games = GAME_CATALOG
+const boardGamePlugins = BOARD_GAME_PLUGINS
 const officialGames = GAME_CATALOG.filter((game) => game.source === 'official')
 const builtInRooms = computed(() => arcade.availableRooms.filter(
   (room) => (
@@ -224,6 +227,23 @@ function openGameCategories() {
           </div>
         </div>
       </section>
+
+      <button
+        type="button"
+        class="board-game-collection-card surface"
+        data-ui-interaction="lift"
+        aria-label="打开桌游合集"
+        @click="emit('openBoardGames')"
+      >
+        <span class="board-game-collection-icon"><Shapes :size="22" /></span>
+        <span class="board-game-collection-copy">
+          <small>BOARD GAME COLLECTION</small>
+          <strong>桌游合集</strong>
+          <em>独立于官方与社区游戏的可插拔桌游空间</em>
+        </span>
+        <b>{{ boardGamePlugins.length ? `${boardGamePlugins.length} 款已安装` : '等待桌游插件' }}</b>
+        <ChevronRight :size="19" />
+      </button>
 
       <section ref="gamesSection" class="hall-game-categories" aria-label="游戏分类">
         <GameCategoryBrowser
@@ -692,6 +712,77 @@ function openGameCategories() {
   cursor: default;
 }
 
+.board-game-collection-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 88px;
+  margin: 14px 0 24px;
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+  border-radius: var(--radius-card);
+  padding: 14px 18px;
+  color: var(--text);
+  background:
+    radial-gradient(circle at 82% 10%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 34%),
+    var(--material-pattern),
+    var(--surface-elevated);
+  text-align: left;
+  cursor: pointer;
+}
+
+.board-game-collection-icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  aspect-ratio: 1;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  border-radius: var(--radius-control);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface-inset));
+}
+
+.board-game-collection-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.board-game-collection-copy small {
+  color: var(--accent);
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: .12em;
+}
+
+.board-game-collection-copy strong {
+  font-size: 16px;
+}
+
+.board-game-collection-copy em {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10px;
+  font-style: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.board-game-collection-card > b {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 6px 9px;
+  color: var(--muted);
+  background: var(--surface-inset);
+  font-size: 9px;
+  white-space: nowrap;
+}
+
+.board-game-collection-card > svg {
+  color: var(--muted);
+}
+
 .hall-game-categories {
   scroll-margin-top: 20px;
 }
@@ -718,7 +809,8 @@ function openGameCategories() {
 :global(:root[data-theme="emerald"] .hall-sidebar),
 :global(:root[data-theme="emerald"] .hall-topbar),
 :global(:root[data-theme="emerald"] .hall-hub),
-:global(:root[data-theme="emerald"] .hall-personal-card) {
+:global(:root[data-theme="emerald"] .hall-personal-card),
+:global(:root[data-theme="emerald"] .board-game-collection-card) {
   background:
     var(--panel-sheen),
     linear-gradient(160deg, rgba(17, 38, 58, .8), rgba(3, 11, 20, .94));
@@ -737,7 +829,8 @@ function openGameCategories() {
   }
 
   .hall-sidebar button:hover,
-  .hall-personal-card:hover {
+  .hall-personal-card:hover,
+  .board-game-collection-card:hover {
     border-color: var(--line-strong);
     transform: translateY(-2px);
   }
@@ -914,6 +1007,22 @@ function openGameCategories() {
 
   .hall-room-anchor :deep(.lobby-room-panel) {
     min-height: 0;
+  }
+
+  .board-game-collection-card {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 10px;
+    min-height: 76px;
+    padding: 11px 12px;
+  }
+
+  .board-game-collection-icon {
+    width: 42px;
+  }
+
+  .board-game-collection-copy em,
+  .board-game-collection-card > svg {
+    display: none;
   }
 
 }

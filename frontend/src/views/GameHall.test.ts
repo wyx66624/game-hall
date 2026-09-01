@@ -29,6 +29,8 @@ describe('GameHall', () => {
     expect(wrapper.find('.hall-mobile-dock').exists()).toBe(true)
     expect(wrapper.find('[aria-label="查看游戏分类"]').exists()).toBe(true)
     expect(wrapper.find('[aria-label="手机端：游戏分类"]').exists()).toBe(true)
+    expect(wrapper.get('[aria-label="打开桌游合集"]').text()).toContain('桌游合集')
+    expect(wrapper.get('[aria-label="打开桌游合集"]').text()).toContain('等待桌游插件')
     expect(wrapper.findAll('.account-bar-actions button')).toHaveLength(3)
     expect(wrapper.get('.account-bar-actions [aria-label="查看全部战绩"]').text()).toContain('全部战绩')
     expect(wrapper.get('[aria-label="退出登录"]').text()).toContain('退出')
@@ -39,6 +41,8 @@ describe('GameHall', () => {
     )
     await wrapper.get('.account-bar-actions [aria-label="打开设置"]').trigger('click')
     expect(wrapper.emitted('settings')).toHaveLength(1)
+    await wrapper.get('[aria-label="打开桌游合集"]').trigger('click')
+    expect(wrapper.emitted('openBoardGames')).toHaveLength(1)
     await wrapper.get('[aria-label="查看社区游戏分类"]').trigger('click')
     expect(wrapper.findAll('.game-library-card')).toHaveLength(COMMUNITY_GAME_REGISTRATIONS.length)
     for (const registration of COMMUNITY_GAME_REGISTRATIONS) {

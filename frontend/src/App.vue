@@ -40,6 +40,7 @@ import {
 } from './socket'
 import { useArcadeStore } from './stores/arcade'
 import { gameCatalogItem } from './gameCatalog'
+import type { BoardGamePlugin } from './boardGamePlugins'
 import type { ArcadeGameKey, GameCatalogItem } from './types/arcade'
 import AccountGate from './views/AccountGate.vue'
 import ArcadeHome from './views/ArcadeHome.vue'
@@ -87,6 +88,14 @@ const routedRoomSnapshot = computed(() => {
 
 function openGame(game: GameCatalogItem) {
   void router.push({ name: 'game', params: { gameKey: game.key } })
+}
+
+function openBoardGamePlugin(plugin: BoardGamePlugin) {
+  void router.push(plugin.entryPath)
+}
+
+function openBoardGames() {
+  void router.push({ name: 'board-games' })
 }
 
 function openHall() {
@@ -621,8 +630,16 @@ onMounted(async () => {
         @logout="logout"
         @settings="openSettings"
         @select="openGame"
+        @open-board-games="openBoardGames"
         @open-room="openRoom"
         @resume-room="resumeRoom"
+      />
+      <component
+        :is="Component"
+        v-else-if="route.name === 'board-games'"
+        @back="openHall"
+        @settings="openSettings"
+        @select="openBoardGamePlugin"
       />
       <component
         :is="Component"

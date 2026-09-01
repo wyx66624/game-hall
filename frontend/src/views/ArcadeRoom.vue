@@ -168,6 +168,8 @@ function openSharedChat() {
     :class="{
       'arcade-room--wide': roomLayout === 'wide',
       'arcade-room--immersive': roomLayout === 'immersive',
+      'arcade-room--pyramid-wide': snapshot.gameKey === 'plugin-pyramid-solitaire',
+      'arcade-room--crazy-futures-full': snapshot.gameKey === 'plugin-crazy-futures',
       'arcade-room--active': snapshot.phase !== 'lobby',
       'arcade-room--board-game': registration?.presentation.skinKind === 'board',
       'arcade-room--spectating': isSpectating,
@@ -412,6 +414,8 @@ function openSharedChat() {
 
 <style scoped>
 .arcade-room { padding-bottom: 70px; }
+.arcade-room.arcade-room--pyramid-wide { width: min(100%, 1080px); }
+.arcade-room.arcade-room--crazy-futures-full { width: 100%; max-width: none; padding-right: clamp(10px, 1.4vw, 24px); padding-left: clamp(10px, 1.4vw, 24px); }
 .guest-match-notice { margin: 0 0 18px; padding: 12px 15px; border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); background: color-mix(in srgb, var(--accent) 7%, var(--surface)); }
 .guest-match-notice strong,.guest-match-notice span { display: block; }.guest-match-notice strong { color: var(--accent); font-size: 13px; }.guest-match-notice span { margin-top: 4px; color: var(--muted); font-size: 11px; line-height: 1.55; }
 .spectator-mode-banner { display: flex; align-items: center; gap: 11px; margin: 0 0 18px; padding: 12px 15px; border-color: color-mix(in srgb, #68c8df 38%, var(--line)); background: color-mix(in srgb, #68c8df 7%, var(--surface)); }
